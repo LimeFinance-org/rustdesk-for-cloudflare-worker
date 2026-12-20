@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers'
-import { reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
+import { evictDurableObject, reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as rendezvous from '../src/hbbs-rendezvous'
 
@@ -130,28 +130,137 @@ describe('hbbs rendezvous', () => {
 		}
 	})
 
-	it('relays punch-hole requests sent on a separate, unregistered connection', async () => {
+	async function offer(target: Client, controller: Client) {
+		send(controller, {
+			oneofKind: 'punchHoleRequest',
+			punchHoleRequest: rendezvous.PunchHoleRequest.create({ id: 'device-a', licenceKey: RELAY_KEY }),
+		})
+		const msg = await receive(target)
+		if (msg.oneofKind !== 'punchHole') {
+			throw Error('expected a punch offer')
+		}
+		const { forceRelay, relayServer, socketAddr } = msg.punchHole
+		expect(forceRelay).toBe(true)
+		expect(relayServer).toMatch(/^wss:\/\/relay[.]example[.]test\/ws\/relay\/[a-f0-9]{64}$/)
+		expect(socketAddr.length).toBe(18)
+		return rendezvous.RelayResponse.create({
+			uuid: crypto.randomUUID(),
+			version: '1.5.5',
+			relayServer,
+			socketAddr,
+			union: { oneofKind: 'id', id: 'device-a' },
+		})
+	}
+
+	it('restores a pre-upgrade binary registration when the object wakes up', async () => {
 		const stub = hbbsStub()
 		const target = await register(stub, 'device-a')
+		await runInDurableObject(stub, (_instance, state) => {
+			const [socket] = state.getWebSockets()
+			socket.serializeAttachment({
+				id: 'device-a', uuid: 'device-a-uuid', ip: '', pk: new Uint8Array(32).fill(7),
+			})
+		})
+		await evictDurableObject(stub)
+		send(target, {
+			oneofKind: 'registerPeer',
+			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a' }),
+		})
+		expect(await receive(target)).toMatchObject({ registerPeerResponse: { requestPk: false } })
+		const restored = await runInDurableObject(stub, (_instance, state) =>
+			state.getWebSockets()[0].deserializeAttachment().pk)
+		expect(restored).toBe(btoa(String.fromCharCode(...new Uint8Array(32).fill(7))))
+		const controller = await connect(stub)
+		const reply = await offer(target, controller)
+		reply.version = '1.4.3'
+		await evictDurableObject(stub)
+		send(await connect(stub), { oneofKind: 'relayResponse', relayResponse: reply })
+		expect(await receive(controller)).toMatchObject({
+			relayResponse: { uuid: reply.uuid, version: '1.4.3', relayServer: reply.relayServer },
+		})
+	})
 
+	it('requests registration again for a malformed key', async () => {
+		const target = await connect(hbbsStub())
+		send(target, {
+			oneofKind: 'registerPk',
+			registerPk: rendezvous.RegisterPk.create({ id: 'device-a', pk: new Uint8Array(31) }),
+		})
+		expect((await receive(target)).oneofKind).toBe('registerPkResponse')
+		send(target, {
+			oneofKind: 'registerPeer',
+			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a' }),
+		})
+		expect(await receive(target)).toMatchObject({ registerPeerResponse: { requestPk: true } })
+	})
+
+	it('matches out-of-order replies on fresh sockets with the default relay credential', async () => {
+		const stub = hbbsStub()
+		const target = await register(stub, 'device-a')
+		const a = await connect(stub)
+		const b = await connect(stub)
+		const first = await offer(target, a)
+		const second = await offer(target, b)
+		expect(first.relayServer).not.toBe(second.relayServer)
+		for (const [controller, reply] of [[b, second], [a, first]] as const) {
+			send(await connect(stub), { oneofKind: 'relayResponse', relayResponse: reply })
+			const msg = await receive(controller)
+			expect(msg).toMatchObject({
+				oneofKind: 'relayResponse',
+				relayResponse: {
+					uuid: reply.uuid,
+					relayServer: reply.relayServer,
+					version: reply.version,
+					union: { oneofKind: undefined },
+				},
+			})
+		}
+	})
+
+	it('ignores a superseded offer, wrong target, invalid UUID and replayed reply', async () => {
+		const stub = hbbsStub()
+		const target = await register(stub, 'device-a')
+		const controller = await connect(stub)
+		const old = await offer(target, controller)
+		const reply = await offer(target, controller)
+		const responder = await connect(stub)
+		const respond = (relayResponse: rendezvous.RelayResponse) =>
+			send(responder, { oneofKind: 'relayResponse', relayResponse })
+		respond(old)
+		respond({ ...reply, union: { oneofKind: 'id', id: 'other' }, uuid: 'wrong-target' })
+		respond({ ...reply, uuid: 'invalid uuid' })
+		respond(reply)
+		expect(await receive(controller)).toMatchObject({ relayResponse: { uuid: reply.uuid } })
+		respond(reply)
+		// A response on the same socket is a barrier for the replay above.
+		send(responder, { oneofKind: 'onlineRequest', onlineRequest: rendezvous.OnlineRequest.create() })
+		expect((await receive(responder)).oneofKind).toBe('onlineResponse')
+		send(controller, { oneofKind: 'onlineRequest', onlineRequest: rendezvous.OnlineRequest.create() })
+		expect((await receive(controller)).oneofKind).toBe('onlineResponse')
+	})
+
+	it('refuses a peer-supplied relay host', async () => {
+		const stub = hbbsStub()
+		const controller = await connect(stub)
+		const reply = await offer(await register(stub, 'device-a'), controller)
+		send(await connect(stub), {
+			oneofKind: 'relayResponse',
+			relayResponse: { ...reply, relayServer: 'wss://other.test/ws/relay' },
+		})
+		expect((await receive(controller)).oneofKind).toBe('punchHoleResponse')
+	})
+
+	it('rejects an invalid relay key before offering a session', async () => {
+		const stub = hbbsStub()
 		const controller = await connect(stub)
 		send(controller, {
 			oneofKind: 'punchHoleRequest',
-			punchHoleRequest: rendezvous.PunchHoleRequest.create({
-				id: 'device-a',
-				licenceKey: RELAY_KEY,
-			}),
+			punchHoleRequest: rendezvous.PunchHoleRequest.create({ id: 'device-a', licenceKey: 'wrong' }),
 		})
-
-		const toController = await receive(controller)
-		expect(toController.oneofKind).toBe('relayResponse')
-		const toTarget = await receive(target)
-		expect(toTarget.oneofKind).toBe('requestRelay')
-		if (toController.oneofKind === 'relayResponse' && toTarget.oneofKind === 'requestRelay') {
-			expect(toController.relayResponse.relayServer)
-				.toBe(`wss://relay.example.test/ws/relay/${toController.relayResponse.uuid}`)
-			expect(toTarget.requestRelay.uuid).toBe(toController.relayResponse.uuid)
-		}
+		expect(await receive(controller)).toMatchObject({
+			oneofKind: 'punchHoleResponse',
+			punchHoleResponse: { failure: rendezvous.PunchHoleResponse_Failure.LICENSE_MISMATCH },
+		})
 	})
 
 	it('keeps the connection open for heartbeats and unsupported messages', async () => {
