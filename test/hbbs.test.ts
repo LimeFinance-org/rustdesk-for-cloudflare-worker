@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers'
-import { reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
+import { evictDurableObject, reset, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as rendezvous from '../src/hbbs-rendezvous'
 
@@ -151,6 +151,48 @@ describe('hbbs rendezvous', () => {
 			union: { oneofKind: 'id', id: 'device-a' },
 		})
 	}
+
+	it('restores a pre-upgrade binary registration when the object wakes up', async () => {
+		const stub = hbbsStub()
+		const target = await register(stub, 'device-a')
+		await runInDurableObject(stub, (_instance, state) => {
+			const [socket] = state.getWebSockets()
+			socket.serializeAttachment({
+				id: 'device-a', uuid: 'device-a-uuid', ip: '', pk: new Uint8Array(32).fill(7),
+			})
+		})
+		await evictDurableObject(stub)
+		send(target, {
+			oneofKind: 'registerPeer',
+			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a' }),
+		})
+		expect(await receive(target)).toMatchObject({ registerPeerResponse: { requestPk: false } })
+		const restored = await runInDurableObject(stub, (_instance, state) =>
+			state.getWebSockets()[0].deserializeAttachment().pk)
+		expect(restored).toBe(btoa(String.fromCharCode(...new Uint8Array(32).fill(7))))
+		const controller = await connect(stub)
+		const reply = await offer(target, controller)
+		reply.version = '1.4.3'
+		await evictDurableObject(stub)
+		send(await connect(stub), { oneofKind: 'relayResponse', relayResponse: reply })
+		expect(await receive(controller)).toMatchObject({
+			relayResponse: { uuid: reply.uuid, version: '1.4.3', relayServer: reply.relayServer },
+		})
+	})
+
+	it('requests registration again for a malformed key', async () => {
+		const target = await connect(hbbsStub())
+		send(target, {
+			oneofKind: 'registerPk',
+			registerPk: rendezvous.RegisterPk.create({ id: 'device-a', pk: new Uint8Array(31) }),
+		})
+		expect((await receive(target)).oneofKind).toBe('registerPkResponse')
+		send(target, {
+			oneofKind: 'registerPeer',
+			registerPeer: rendezvous.RegisterPeer.create({ id: 'device-a' }),
+		})
+		expect(await receive(target)).toMatchObject({ registerPeerResponse: { requestPk: true } })
+	})
 
 	it('matches out-of-order replies on fresh sockets with the default relay credential', async () => {
 		const stub = hbbsStub()

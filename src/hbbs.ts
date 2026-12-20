@@ -42,6 +42,7 @@ interface BufferedWebSocket extends WebSocket {
 }
 
 interface HbbsSession {
+	keyRefreshAt?: number
 	ip: string
 	id: string
 	uuid: string
@@ -124,6 +125,21 @@ function readRelayAttachment(socket: WebSocket): RelaySocketAttachment | null {
 	return { role, connectedAt }
 }
 
+// Older Workers serialized RegisterPk.pk directly on the WebSocket.
+// A hibernated registration can outlive several Worker deployments.
+function registrationKey(value: unknown): string {
+	if (value instanceof Uint8Array && value.byteLength === 32) {
+		return bytesToBase64(value)
+	}
+	if (value instanceof ArrayBuffer && value.byteLength === 32) {
+		return bytesToBase64(new Uint8Array(value))
+	}
+	if (typeof value === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(value)) {
+		return value
+	}
+	return ''
+}
+
 function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 	const record = asRecord(socket.deserializeAttachment() as unknown)
 	if (!record) {
@@ -139,32 +155,14 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 		}
 	}
 
-	if (record.kind === 'session'
-		&& typeof record.ip === 'string'
-		&& typeof record.id === 'string'
-		&& typeof record.uuid === 'string'
-		&& typeof record.pk === 'string'
-		&& typeof record.registeredAt === 'number') {
-		return {
-			kind: 'session',
-			ip: record.ip,
-			id: record.id,
-			uuid: record.uuid,
-			pk: record.pk,
-			registeredAt: Number.isFinite(record.registeredAt)
-				? record.registeredAt
-				: 0,
-		}
-	}
-
-	// Read attachments written by versions before the explicit `kind` field.
+	// Attachments predating the kind field have the same id and uuid.
 	if (typeof record.id === 'string' && typeof record.uuid === 'string') {
 		return {
 			kind: 'session',
 			ip: typeof record.ip === 'string' ? record.ip : '',
 			id: record.id,
 			uuid: record.uuid,
-			pk: typeof record.pk === 'string' ? record.pk : '',
+			pk: registrationKey(record.pk),
 			registeredAt: typeof record.registeredAt === 'number'
 				&& Number.isFinite(record.registeredAt)
 				? record.registeredAt
@@ -600,6 +598,14 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				continue
 			}
 
+			if (meta.pk && meta.registeredAt === 0) {
+				// Persist the normalized key without changing reconnect ordering.
+				const stored = asRecord(webSocket.deserializeAttachment())
+				if (stored && typeof stored.pk !== 'string') {
+					webSocket.serializeAttachment({ ...stored, pk: meta.pk })
+					logEvent('restored binary registration key')
+				}
+			}
 			const existing = this.sessions.get(meta.id)
 			if (!existing || existing.registeredAt <= meta.registeredAt) {
 				this.sessions.set(meta.id, {
@@ -876,13 +882,29 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// and returns the relay it will actually join.
 		let signedPk: Uint8Array | undefined
 		if (this.env.KEY_PRIV !== undefined) {
+			if (!onlineSession.pk) {
+				// Ask the registered socket for its key. RustDesk retries the
+				// punch automatically, so let that retry use the fresh record.
+				const now = Date.now()
+				if (!onlineSession.keyRefreshAt || now - onlineSession.keyRefreshAt > RELAY_OFFER_TTL_MS) {
+					onlineSession.keyRefreshAt = now
+					logEvent('requesting fresh peer registration')
+					this.sendRendezvous({
+						registerPeerResponse: rendezvous.RegisterPeerResponse.create({ requestPk: true }),
+					}, onlineSession.socket)
+					return
+				}
+				this.sendPunchFailure(socket, 'Remote device has not supplied a valid public key',
+					rendezvous.PunchHoleResponse_Failure.OFFLINE)
+				return
+			}
 			try {
 				signedPk = await signPeerIdentity(targetId, onlineSession.pk, this.env.KEY_PRIV, relayKey)
 			} catch {
 				logEvent('peer identity signing failed')
 				this.sendPunchFailure(
 					socket,
-					'Unable to verify server signing key or peer registration',
+					'Unable to verify server signing key',
 					rendezvous.PunchHoleResponse_Failure.OFFLINE,
 				)
 				return
@@ -929,7 +951,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	handleRegisterPk(req: rendezvous.RegisterPk, socket: WebSocket): boolean {
 		const peerId = req.id.trim()
 		const peerUuid = new TextDecoder().decode(req.uuid)
-		const peerPk = bytesToBase64(req.pk)
+		const peerPk = registrationKey(req.pk)
 		if (!isValidPeerId(peerId)) {
 			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.INVALID_ID_FORMAT)
 			closeSocket(socket, 4004, 'invalid peer id')
