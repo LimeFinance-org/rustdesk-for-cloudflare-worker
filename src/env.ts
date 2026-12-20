@@ -7,6 +7,7 @@
  */
 export type WorkerEnv = Env & {
 	RELAY_KEY?: string
+	KEY_PRIV?: string
 	HBBS_RELAY_URL?: string
 	MAX_SESSIONS?: string
 	MAX_RELAY_QUEUE_MESSAGES?: string

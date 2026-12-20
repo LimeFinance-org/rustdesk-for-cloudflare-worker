@@ -59,7 +59,7 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 |---|---|
 | **Use WebSocket** | ✅ 勾选 |
 | ID 服务器 | 你的域名（不带端口和协议头） |
-| 中继服务器 | 你的域名 |
+| 中继服务器 | 留空，让被控端使用 Worker 为本次会话分配的中继地址 |
 | API Server | `https://你的域名`（必须带 https） |
 | Key | `config.json` 里的 `key` |
 
@@ -85,7 +85,8 @@ npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
 ## 安全
 
 - 全程 wss（TLS）传输；Worker 只转发 WebSocket 帧
-- 中继请求必须携带正确的 `key`，否则拒绝；这里的 `key` 是本项目的 Relay 接入密钥，不等同于原生 hbbs 的服务器公钥
+- 默认情况下，`key` 是中继接入密钥。已有部署可继续使用原密钥，无需配置签名私钥。
+- 如需使用已有的 RustDesk Ed25519 密钥对为注册设备的身份签名，请将 Worker 和两端客户端的 `key` 设为 Base64 编码的公钥。仅通过 `npx wrangler secret put KEY_PRIV -c wrangler.local.json` 将对应的私钥保存为 Worker 密文。支持 Base64 编码的种子、Base64 编码的 64 字节密钥对或 PKCS#8。配置后，密钥不匹配时会中止握手。此模式下，持有公钥的人都能通过中继接入检查。
 - 默认最多 100 个在线 ID（防滥用），可用 `npx wrangler secret put MAX_SESSIONS` 调整
 - 建议被控端同时设置强密码或 2FA
 
@@ -94,6 +95,7 @@ npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
 | 现象 | 解决 |
 |---|---|
 | 客户端一直不"就绪" | API Server 必须以 `https://` 开头；确认客户端日志显示 `wss://` |
+| 已就绪但连接时一直黑屏 | 使用 RustDesk 1.5.5 时，请清空中继服务器设置，检查日志中是否出现 `relay offer confirmed` 和同一会话的两条 `relay socket assigned`。 |
 | 能上线但一连就断 | 两端 Key 必须与 `config.json` 的 `key` 一致；看 `npm run tail` 有无 `relay auth failed` |
 | 中国大陆连不上 | 必须绑自己的域名（`workers.dev` 被屏蔽）；普通 Workers 不能保证中国大陆节点或固定中国 IP，可先保持 `locationHint: "apac"` 并实测 |
 | 突然全部连不上 | 免费额度用尽，每天 UTC 0 点（北京 8 点）恢复 |
