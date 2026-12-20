@@ -20,7 +20,7 @@ RustDesk 客户端内置 "Use WebSocket" 模式，本项目在 Cloudflare Worker
 
 ## 部署
 
-准备：一个 [Cloudflare 免费账号](https://dash.cloudflare.com/sign-up)（域名托管在其中）+ Node.js ≥ 18。
+准备：一个 [Cloudflare 免费账号](https://dash.cloudflare.com/sign-up)（域名托管在其中）+ Node.js ≥ 22.19.0。
 
 > ⚠️ 默认的 `workers.dev` 域名在**中国大陆被屏蔽**，请绑定自己的域名。
 

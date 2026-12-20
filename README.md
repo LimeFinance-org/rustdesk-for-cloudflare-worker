@@ -20,7 +20,7 @@ Verified with RustDesk client 1.4.9 (works with 1.4.3+). Based on [lichon/hbbs-w
 
 ## Deploy
 
-Prerequisites: a free [Cloudflare account](https://dash.cloudflare.com/sign-up) with your domain hosted in it, and Node.js ≥ 18.
+Prerequisites: a free [Cloudflare account](https://dash.cloudflare.com/sign-up) with your domain hosted in it, and Node.js ≥ 22.19.0.
 
 > ⚠️ The default `workers.dev` domain is blocked in **Mainland China** — bind your own domain.
 
