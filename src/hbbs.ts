@@ -37,7 +37,7 @@ interface RelaySocketAttachment {
 	connectedAt: number
 }
 
-interface BufferedWebSocket extends WebSocket {
+type BufferedWebSocket = WebSocket & {
 	readonly bufferedAmount?: number
 }
 
