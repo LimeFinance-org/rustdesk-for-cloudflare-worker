@@ -40,6 +40,20 @@ git clone https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker.git 
    - Enter or confirm your **Custom Domain** (with a one-click connectivity check).
    - Click **Save & Lock Setup** — the config is saved in Durable Object SQLite storage and the setup page permanently locks itself so nobody else can access or modify it. Copy the displayed settings (or the one-click RustDesk import string) directly into both RustDesk clients.
 
+### Optional: Ask an AI Agent to Deploy It for You
+
+Copy and paste this prompt into Claude Code, Cursor, Codex, or Antigravity:
+
+```text
+Please deploy https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker to my Cloudflare account using Cloudflare Workers.
+1. Verify Node.js >= 22.19.0, clone the repository, and run `npm install`.
+2. Check if Wrangler is authenticated (`npx wrangler whoami`); if not, guide me to run `npx wrangler login`.
+3. Deploy the Worker directly with `npx wrangler deploy` (no KV namespace or manual secrets needed; Durable Objects are created automatically from `wrangler.json`).
+4. Once deployed, give me the Worker URL and guide me to:
+   - Bind my own Custom Domain under Cloudflare Dashboard -> Workers & Pages -> this Worker -> Settings -> Domains & Routes -> Add -> Custom domain (required in Mainland China since `workers.dev` is blocked).
+   - Open my domain in a browser to complete the built-in First-Run Setup Wizard (generate or enter a Key, save and lock it), then configure both RustDesk clients with Use WebSocket enabled and Relay Server left blank.
+```
+
 ### Optional: Scripted Secret Setup (`config.json`)
 
 If you prefer managing `RELAY_KEY` and `HBBS_RELAY_URL` as Cloudflare Secrets via CLI:
