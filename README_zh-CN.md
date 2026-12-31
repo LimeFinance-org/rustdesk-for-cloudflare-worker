@@ -20,29 +20,34 @@ RustDesk 客户端内置 "Use WebSocket" 模式，本项目在 Cloudflare Worker
 
 ## 部署
 
-### 方式一：一键网页部署（推荐，无需 Node.js、命令行或 KV）
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker)
-
-1. 点击上方 **Deploy to Cloudflare** 按钮，登录你的 Cloudflare 免费账号并确认部署（Cloudflare 会自动创建 Durable Objects 并开启随 GitHub 自动更新）。
-2. *（推荐，中国大陆必须）* 在 Cloudflare 控制台 → **Workers & Pages** → 点进你的 Worker → **Settings（设置）→ Domains & Routes（域和路由）→ Add（添加）→ Custom domain（自定义域）**，绑定你自己的域名（例如 `rust.example.com`；默认的 `*.workers.dev` 在中国大陆被屏蔽）。
-3. 浏览器打开你的域名，会自动弹出内置的 **首次初始化向导页面**：
-   - 默认已随机生成 256 位高强度 **Key**（右侧点「刷新」可重新生成，也可直接手动输入自定义 Key）；
-   - 填写或确认你的 **绑定域名**（支持一键检测域名连通状态）；
-   - 点击 **保存配置并锁定本页面**，密钥会保存在 Durable Object SQLite 存储中且初始化页面立即永久锁定（陌生人无法再次访问或篡改），页面会直接给出两端 RustDesk 配置清单和一键导入配置串。
-
-### 方式二：本地命令行部署（适合开发者）
-
 准备：一个 [Cloudflare 免费账号](https://dash.cloudflare.com/sign-up)（域名托管在其中）+ Node.js ≥ 22.19.0。
 
 > ⚠️ 默认的 `workers.dev` 域名在**中国大陆被屏蔽**，请绑定自己的域名。
 
+### 1. 一条命令直接部署（推荐，无需建 KV 或手动配 Secret）
+
 ```bash
-npm install
-npx wrangler login          # 浏览器中点 Allow
+git clone https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker.git && cd rustdesk-for-cloudflare-worker && npm install && npx wrangler deploy
+```
+
+*（首次使用 Wrangler 若未登录，会自动打开浏览器点一次 Allow 完成登录；Durable Objects 会在部署时自动创建。）*
+
+### 2. 打开网页设置 Key 与域名
+
+1. *（推荐，中国大陆必须）* 在 Cloudflare 控制台 → **Workers & Pages** → 点进该 Worker → **Settings（设置）→ Domains & Routes（域和路由）→ Add（添加）→ Custom domain（自定义域）**，绑定你自己的域名（例如 `rust.example.com`）。
+2. 浏览器访问你的域名，自动弹出内置的 **首次初始化向导页面**：
+   - 默认已随机生成 256 位高强度 **Key**（点击右侧「刷新」可重新随机生成，也可直接手动输入自定义 Key）；
+   - 填写或确认你的 **绑定域名**（支持一键检测域名连通状态）；
+   - 点击 **保存配置并锁定本页面**，配置将持久化到 Durable Object SQLite 中且初始化页面立即永久锁定（之后不可再访问或修改），页面直接给出两端 RustDesk 配置清单与一键导入配置串。
+
+### 可选：使用脚本管理本地 `config.json` 与 Secret
+
+如果你习惯通过本地配置文件与 Cloudflare Secrets 管理密钥和域名：
+
+```bash
 npm run setup               # 首次运行只生成 config.json，然后退出
 # 编辑 config.json，填入你的域名、密钥和可选的 locationHint
-npm run setup               # 再次运行：生成部署配置并上传 Secret
+npm run setup               # 再次运行：生成 wrangler.local.json 并上传 Secret
 npm run deploy              # 使用 setup 生成的配置部署；不会重复上传 Secret
 ```
 
@@ -76,7 +81,7 @@ RustDesk → 设置 → 网络 → 解锁高级网络设置：
 | ID 服务器 | 你的域名（不带端口和协议头） |
 | 中继服务器 | 留空，让被控端使用 Worker 为本次会话分配的中继地址 |
 | API Server | `https://你的域名`（必须带 https） |
-| Key | `config.json` 里的 `key` |
+| Key | 初始化网页保存的 `Key`（或 `config.json` 里的 `key`） |
 
 被控端显示 **"就绪"** 即注册成功。服务端日志：`npm run tail`。
 
