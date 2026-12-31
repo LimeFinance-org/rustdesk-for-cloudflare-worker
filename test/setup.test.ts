@@ -139,6 +139,7 @@ describe('first-run Web Setup Wizard & SQLite key storage', () => {
 		expect(html).toContain('refreshKeyBtn')
 		expect(html).toContain('domainInput')
 		expect(html).toContain('demo.myacct.workers.dev')
+		expect(html).toContain(".replace(/=+$/, '').split('').reverse().join('')")
 
 		// 2. Cross-origin CSRF attempt is rejected.
 		const csrfRes = await worker.fetch(new Request('https://demo.myacct.workers.dev/_setup', {

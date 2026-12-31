@@ -724,7 +724,7 @@ details li { margin-bottom: 4px; }
 		const bytes = new TextEncoder().encode(payload);
 		let bin = '';
 		for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-		const encoded = btoa(bin);
+		const encoded = btoa(bin).replace(/=+$/, '').split('').reverse().join('');
 		copyText(encoded, $('copyImportBtn'));
 	});
 
