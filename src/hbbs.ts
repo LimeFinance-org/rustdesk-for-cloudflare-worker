@@ -5,10 +5,13 @@ import { PeerIdentitySigner } from './identity'
 import {
 	bytesToBase64,
 	isValidPeerId,
+	isValidRelayKey,
 	MAX_ONLINE_QUERY_PEERS,
 	messageByteLength,
+	normalizeCustomDomain,
 	normalizeRelayBaseUrl,
 	packOnlineStates,
+	readLocationHint,
 	readOptionalLocationHint,
 	readPositiveInteger,
 	sha256Sync,
@@ -38,7 +41,18 @@ interface RelaySocketAttachment {
 	connectedAt: number
 	uuid?: string
 	paired?: boolean
+	keyHash?: Uint8Array
 }
+
+interface StoredSetupConfig {
+	relayKey: string
+	relayDomain: string
+	initializedAt: number
+}
+
+export type SetupInitResult =
+	| { ok: true; domain: string }
+	| { ok: false; error: 'already_configured' | 'invalid_key' | 'invalid_domain'; message: string }
 
 type BufferedWebSocket = WebSocket & {
 	readonly bufferedAmount?: number
@@ -103,6 +117,7 @@ const HBBS_KEEP_ALIVE_SECONDS = 90
 const HBBS_HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_FRAME = new ArrayBuffer(0)
 const ORIGIN_STORAGE_KEY = 'hbbs.origin'
+const SETUP_STORAGE_KEY = 'hbbs.setup'
 // Bypass Durable Object input/output gates on non-critical alarm and origin
 // persistence calls (which are already serialized in JS) so WebSocket upgrades,
 // signaling replies, and remote-control frames never stall waiting on disk flush.
@@ -148,12 +163,21 @@ function readRelayAttachment(socket: WebSocket): RelaySocketAttachment | null {
 		? record.uuid
 		: undefined
 	const paired = record.paired === true ? true : undefined
+	let keyHash: Uint8Array | undefined
+	if (record.keyHash instanceof Uint8Array && record.keyHash.byteLength === 32) {
+		keyHash = record.keyHash
+	} else if (record.keyHash instanceof ArrayBuffer && record.keyHash.byteLength === 32) {
+		keyHash = new Uint8Array(record.keyHash)
+	}
 	const attachment: RelaySocketAttachment = { role, connectedAt }
 	if (uuid) {
 		attachment.uuid = uuid
 	}
 	if (paired) {
 		attachment.paired = true
+	}
+	if (keyHash) {
+		attachment.keyHash = keyHash
 	}
 	return attachment
 }
@@ -359,6 +383,9 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			}
 
 			hasAnyAttachedSocket = true
+			if (!env.RELAY_KEY?.trim() && !this.expectedKeyHash && attachment.keyHash) {
+				this.expectedKeyHash = attachment.keyHash
+			}
 			if (attachment.paired || attachment.role === 'acceptor') {
 				this.wasPaired = true
 			}
@@ -448,14 +475,25 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			return new Response('Relay session is full', { status: 503 })
 		}
 
+		if (!this.env.RELAY_KEY?.trim() && !this.expectedKeyHash) {
+			const hbbsId = this.env.HBBS.idFromName('hbbs')
+			const hbbsObj = this.env.HBBS.get(hbbsId, {
+				locationHint: readLocationHint(this.env.DO_LOCATION_HINT),
+			})
+			const hash = await hbbsObj.getRelayKeyHash()
+			if (hash) {
+				this.expectedKeyHash = hash instanceof Uint8Array ? hash : new Uint8Array(hash)
+			}
+		}
+
 		const now = Date.now()
 		const webSocketPair = new WebSocketPair()
 		const [client, server] = Object.values(webSocketPair)
 		this.ctx.acceptWebSocket(server)
-		server.serializeAttachment({
-			role: 'pending',
-			connectedAt: now,
-		} satisfies RelaySocketAttachment)
+		const pendingAttachment: RelaySocketAttachment = !this.env.RELAY_KEY?.trim() && this.expectedKeyHash
+			? { role: 'pending', connectedAt: now, keyHash: this.expectedKeyHash }
+			: { role: 'pending', connectedAt: now }
+		server.serializeAttachment(pendingAttachment)
 
 		if (this.handshakeDeadlineAt === 0) {
 			this.handshakeDeadlineAt = now + this.handshakeTimeoutMs
@@ -573,8 +611,7 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		const relayKey = this.env.RELAY_KEY?.trim() ?? ''
 		if (!relayKey) {
 			this.expectedKeyRaw = ''
-			this.expectedKeyHash = null
-			return null
+			return this.expectedKeyHash
 		}
 		if (relayKey !== this.expectedKeyRaw || !this.expectedKeyHash) {
 			this.expectedKeyRaw = relayKey
@@ -677,7 +714,9 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			: Boolean(this.initiator)
 		const attachment: RelaySocketAttachment = completesPairing
 			? { role, connectedAt, uuid, paired: true }
-			: { role, connectedAt, uuid }
+			: !this.env.RELAY_KEY?.trim() && this.expectedKeyHash
+				? { role, connectedAt, uuid, keyHash: this.expectedKeyHash }
+				: { role, connectedAt, uuid }
 		try {
 			socket.serializeAttachment(attachment)
 		} catch (error) {
@@ -928,6 +967,9 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	private identitySigner = new PeerIdentitySigner()
 	private expectedKeyRaw = ''
 	private expectedKeyHash: Uint8Array | null = null
+	private storedRelayKey = ''
+	private storedRelayKeyHash: Uint8Array | null = null
+	private storedRelayDomain = ''
 	private origin = ''
 	private cachedRelayUrlConfigured: string | undefined = undefined
 	private cachedRelayUrlOrigin = ''
@@ -945,13 +987,31 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	constructor(ctx: DurableObjectState, env: WorkerEnv) {
 		super(ctx, env)
 
-		// Production deployments provide HBBS_RELAY_URL, so the relay URL can
-		// be built without waking storage on every hibernation cycle. Keep the
-		// storage fallback for local/dev deployments that only know their request
-		// origin.
-		if (!env.HBBS_RELAY_URL?.trim()) {
+		// Production deployments with RELAY_KEY and HBBS_RELAY_URL configured as
+		// Secrets/Vars avoid touching Durable Object storage on wakeup. When
+		// either is omitted (first-run Web Setup or dev), hydrate stored setup
+		// and/or request origin once during construction.
+		const needOrigin = !env.HBBS_RELAY_URL?.trim()
+		const needSetup = !env.RELAY_KEY?.trim() || needOrigin
+		if (needSetup) {
 			ctx.blockConcurrencyWhile(async () => {
-				this.origin = await ctx.storage.get<string>(ORIGIN_STORAGE_KEY) ?? ''
+				const keysToLoad = needOrigin
+					? [ORIGIN_STORAGE_KEY, SETUP_STORAGE_KEY]
+					: [SETUP_STORAGE_KEY]
+				const loaded = await ctx.storage.get(keysToLoad)
+				if (needOrigin) {
+					const storedOrigin = loaded.get(ORIGIN_STORAGE_KEY)
+					this.origin = typeof storedOrigin === 'string' ? storedOrigin : ''
+				}
+				const setup = asRecord(loaded.get(SETUP_STORAGE_KEY))
+				if (setup && typeof setup.relayKey === 'string' && isValidRelayKey(setup.relayKey)) {
+					this.storedRelayKey = setup.relayKey
+					this.storedRelayKeyHash = sha256Sync(setup.relayKey)
+				}
+				if (setup && typeof setup.relayDomain === 'string') {
+					const normalizedDomain = normalizeCustomDomain(setup.relayDomain)
+					this.storedRelayDomain = normalizedDomain ?? ''
+				}
 			})
 		}
 
@@ -1007,6 +1067,87 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				closeSocket(webSocket, 4009, 'duplicate session')
 			}
 		}
+	}
+
+	isConfigured(): boolean {
+		return this.getActiveRelayKey() !== null
+	}
+
+	getRelayKeyHash(): Uint8Array | null {
+		return this.getActiveRelayKey()?.hash ?? null
+	}
+
+	async initializeSetup(rawKey: string, rawDomain: string): Promise<SetupInitResult> {
+		if (this.env.RELAY_KEY?.trim() || this.storedRelayKey) {
+			return {
+				ok: false,
+				error: 'already_configured',
+				message: 'Already configured',
+			}
+		}
+		if (typeof rawKey !== 'string' || !isValidRelayKey(rawKey)) {
+			return {
+				ok: false,
+				error: 'invalid_key',
+				message: 'Key must be 20–256 characters, single-line, with no leading or trailing spaces',
+			}
+		}
+
+		let normalizedDomain = ''
+		if (typeof rawDomain === 'string' && rawDomain.trim() !== '') {
+			const parsed = normalizeCustomDomain(rawDomain)
+			if (!parsed) {
+				return {
+					ok: false,
+					error: 'invalid_domain',
+					message: 'Invalid domain name',
+				}
+			}
+			normalizedDomain = parsed
+		}
+
+		return this.ctx.blockConcurrencyWhile(async () => {
+			if (this.env.RELAY_KEY?.trim() || this.storedRelayKey) {
+				return {
+					ok: false as const,
+					error: 'already_configured' as const,
+					message: 'Already configured',
+				}
+			}
+			const existing = asRecord(await this.ctx.storage.get(SETUP_STORAGE_KEY))
+			if (existing && typeof existing.relayKey === 'string' && isValidRelayKey(existing.relayKey)) {
+				this.storedRelayKey = existing.relayKey
+				this.storedRelayKeyHash = sha256Sync(existing.relayKey)
+				if (typeof existing.relayDomain === 'string') {
+					this.storedRelayDomain = normalizeCustomDomain(existing.relayDomain) ?? ''
+				}
+				return {
+					ok: false as const,
+					error: 'already_configured' as const,
+					message: 'Already configured',
+				}
+			}
+
+			const record: StoredSetupConfig = {
+				relayKey: rawKey,
+				relayDomain: normalizedDomain,
+				initializedAt: Date.now(),
+			}
+			await this.ctx.storage.put(SETUP_STORAGE_KEY, record)
+			this.storedRelayKey = rawKey
+			this.storedRelayKeyHash = sha256Sync(rawKey)
+			this.storedRelayDomain = normalizedDomain
+			this.cachedRelayUrlConfigured = undefined
+			this.cachedRelayUrlOrigin = ''
+			this.cachedRelayUrl = null
+			logEvent('web setup completed', {
+				hasCustomDomain: Boolean(normalizedDomain),
+			})
+			return {
+				ok: true as const,
+				domain: normalizedDomain,
+			}
+		})
 	}
 
 	async fetch(req: Request): Promise<Response> {
@@ -1280,9 +1421,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	handlePunchHoleRequest(req: rendezvous.PunchHoleRequest, socket: WebSocket): void | Promise<void> {
 		const requester = this.getSessionForSocket(socket)
 
-		const relayKey = this.env.RELAY_KEY?.trim()
-		const expectedKeyHash = this.refreshKeyHash()
-		if (!relayKey || !expectedKeyHash) {
+		const activeKey = this.getActiveRelayKey()
+		if (!activeKey) {
 			logEvent('rendezvous rejected because RELAY_KEY is not configured')
 			this.sendPunchFailure(
 				socket,
@@ -1291,6 +1431,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			)
 			return
 		}
+		const { raw: relayKey, hash: expectedKeyHash } = activeKey
 		if (!timingSafeSecretEqualSync(req.licenceKey, expectedKeyHash)) {
 			logEvent('rendezvous authentication failed')
 			this.sendPunchFailure(
@@ -1581,6 +1722,17 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		}, socket)
 	}
 
+	private getActiveRelayKey(): { raw: string; hash: Uint8Array } | null {
+		const envHash = this.refreshKeyHash()
+		if (envHash && this.expectedKeyRaw) {
+			return { raw: this.expectedKeyRaw, hash: envHash }
+		}
+		if (this.storedRelayKey && this.storedRelayKeyHash) {
+			return { raw: this.storedRelayKey, hash: this.storedRelayKeyHash }
+		}
+		return null
+	}
+
 	private refreshKeyHash(): Uint8Array | null {
 		const relayKey = this.env.RELAY_KEY?.trim() ?? ''
 		if (!relayKey) {
@@ -1668,7 +1820,8 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	private getRelayBaseUrl(): string | null {
-		const configured = this.env.HBBS_RELAY_URL
+		const configured = this.env.HBBS_RELAY_URL?.trim()
+			|| (this.storedRelayDomain ? `wss://${this.storedRelayDomain}` : undefined)
 		if (configured !== this.cachedRelayUrlConfigured || this.origin !== this.cachedRelayUrlOrigin) {
 			this.cachedRelayUrlConfigured = configured
 			this.cachedRelayUrlOrigin = this.origin

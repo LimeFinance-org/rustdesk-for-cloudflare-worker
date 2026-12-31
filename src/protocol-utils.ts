@@ -39,6 +39,35 @@ export function isValidPeerId(peerId: string): boolean {
 		&& /^[A-Za-z0-9_-]+$/.test(peerId)
 }
 
+export function isValidRelayKey(value: string): boolean {
+	return value.length >= 20
+		&& value.length <= 256
+		&& value.trim() === value
+		&& !/[\r\n]/.test(value)
+}
+
+export function normalizeCustomDomain(value: string): string | null {
+	const lower = value.trim().toLowerCase()
+	if (lower.length === 0 || lower.length > 253) {
+		return null
+	}
+	if (/[\s/:]/.test(lower) || lower.startsWith('.') || lower.endsWith('.') || lower.includes('..')) {
+		return null
+	}
+	if (/^\d+(?:\.\d+){3}$/.test(lower)) {
+		return null
+	}
+	if (lower === 'example.com' || lower.endsWith('.example.com')) {
+		return null
+	}
+	try {
+		const parsed = new URL(`https://${lower}`)
+		return parsed.hostname === lower && lower.includes('.') ? lower : null
+	} catch {
+		return null
+	}
+}
+
 export function packOnlineStates(
 	peers: readonly string[],
 	isOnline: (peerId: string) => boolean,

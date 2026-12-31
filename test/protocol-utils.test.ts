@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
 	isValidPeerId,
+	isValidRelayKey,
+	normalizeCustomDomain,
 	normalizeRelayBaseUrl,
 	packOnlineStates,
 	readLocationHint,
@@ -78,5 +80,22 @@ describe('protocol utilities', () => {
 			[1000, 'restarting'],
 		])
 		expect(mockSocket.readyState).toBe(3)
+	})
+
+	it('validates relay keys and custom domains strictly', () => {
+		expect(isValidRelayKey('a'.repeat(20))).toBe(true)
+		expect(isValidRelayKey('a'.repeat(19))).toBe(false)
+		expect(isValidRelayKey('a'.repeat(257))).toBe(false)
+		expect(isValidRelayKey(` ${'a'.repeat(20)}`)).toBe(false)
+		expect(isValidRelayKey(`${'a'.repeat(15)}\n${'b'.repeat(10)}`)).toBe(false)
+
+		expect(normalizeCustomDomain('Rust.MyDomain.org')).toBe('rust.mydomain.org')
+		expect(normalizeCustomDomain('1.2.3.4')).toBeNull()
+		expect(normalizeCustomDomain('rust.example.com')).toBeNull()
+		expect(normalizeCustomDomain('example.com')).toBeNull()
+		expect(normalizeCustomDomain('https://rust.mydomain.org')).toBeNull()
+		expect(normalizeCustomDomain('rust.mydomain.org.')).toBeNull()
+		expect(normalizeCustomDomain('rust..mydomain.org')).toBeNull()
+		expect(normalizeCustomDomain('localhost')).toBeNull()
 	})
 })

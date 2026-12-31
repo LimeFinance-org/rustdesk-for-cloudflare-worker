@@ -4,12 +4,10 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2026-08-31",
 	"compatibility_flags": ["nodejs_compat"],
+	"keep_vars": true,
 	"vars": {
 		"DO_LOCATION_HINT": "apac"
 	},
-	"routes": [
-		{ "pattern": "rust.limefinance.org", "custom_domain": true }
-	],
 	"upload_source_maps": true,
 	"migrations": [
 		{

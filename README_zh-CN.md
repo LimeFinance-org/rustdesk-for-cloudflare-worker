@@ -20,6 +20,19 @@ RustDesk 客户端内置 "Use WebSocket" 模式，本项目在 Cloudflare Worker
 
 ## 部署
 
+### 方式一：一键网页部署（推荐，无需 Node.js、命令行或 KV）
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker)
+
+1. 点击上方 **Deploy to Cloudflare** 按钮，登录你的 Cloudflare 免费账号并确认部署（Cloudflare 会自动创建 Durable Objects 并开启随 GitHub 自动更新）。
+2. *（推荐，中国大陆必须）* 在 Cloudflare 控制台 → **Workers & Pages** → 点进你的 Worker → **Settings（设置）→ Domains & Routes（域和路由）→ Add（添加）→ Custom domain（自定义域）**，绑定你自己的域名（例如 `rust.example.com`；默认的 `*.workers.dev` 在中国大陆被屏蔽）。
+3. 浏览器打开你的域名，会自动弹出内置的 **首次初始化向导页面**：
+   - 默认已随机生成 256 位高强度 **Key**（右侧点「刷新」可重新生成，也可直接手动输入自定义 Key）；
+   - 填写或确认你的 **绑定域名**（支持一键检测域名连通状态）；
+   - 点击 **保存配置并锁定本页面**，密钥会保存在 Durable Object SQLite 存储中且初始化页面立即永久锁定（陌生人无法再次访问或篡改），页面会直接给出两端 RustDesk 配置清单和一键导入配置串。
+
+### 方式二：本地命令行部署（适合开发者）
+
 准备：一个 [Cloudflare 免费账号](https://dash.cloudflare.com/sign-up)（域名托管在其中）+ Node.js ≥ 22.19.0。
 
 > ⚠️ 默认的 `workers.dev` 域名在**中国大陆被屏蔽**，请绑定自己的域名。
@@ -91,7 +104,7 @@ npx wrangler secret delete RELAY_LOCATION_HINT -c wrangler.local.json
 ## 安全
 
 - 全程 wss（TLS）传输；Worker 只转发 WebSocket 帧
-- 默认情况下，`key` 是中继接入密钥。已有部署可继续使用原密钥，无需配置签名私钥。
+- 默认情况下，`key` 是中继接入密钥（可通过首次访问网页向导保存，或通过 Cloudflare `RELAY_KEY` Secret 配置）。网页向导保存后会自动永久锁定；如需日后更换密钥，直接在 Cloudflare 后台添加/更新 `RELAY_KEY` Secret 即可覆盖。已有部署可继续使用原密钥，无需配置签名私钥。
 - 如需使用已有的 RustDesk Ed25519 密钥对为注册设备的身份签名，请将 Worker 和两端客户端的 `key` 设为 Base64 编码的公钥。仅通过 `npx wrangler secret put KEY_PRIV -c wrangler.local.json` 将对应的私钥保存为 Worker 密文。支持 Base64 编码的种子、Base64 编码的 64 字节密钥对或 PKCS#8。配置后，密钥不匹配时会中止握手。此模式下，持有公钥的人都能通过中继接入检查。
 - 默认最多 100 个在线 ID（防滥用），可用 `npx wrangler secret put MAX_SESSIONS` 调整
 - 建议被控端同时设置强密码或 2FA
