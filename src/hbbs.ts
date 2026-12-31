@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import * as rendezvous from './hbbs-rendezvous'
 import type { WorkerEnv } from './env'
+import { signPeerIdentity } from './identity'
 import {
 	bytesToBase64,
 	isValidPeerId,
@@ -25,7 +26,7 @@ type RendezvousPayload =
 	| { registerPkResponse: rendezvous.RegisterPkResponse }
 	| { registerPeerResponse: rendezvous.RegisterPeerResponse }
 	| { punchHoleResponse: rendezvous.PunchHoleResponse }
-	| { requestRelay: rendezvous.RequestRelay }
+	| { punchHole: rendezvous.PunchHole }
 	| { relayResponse: rendezvous.RelayResponse }
 	| { onlineResponse: rendezvous.OnlineResponse }
 
@@ -36,11 +37,12 @@ interface RelaySocketAttachment {
 	connectedAt: number
 }
 
-interface BufferedWebSocket extends WebSocket {
+type BufferedWebSocket = WebSocket & {
 	readonly bufferedAmount?: number
 }
 
 interface HbbsSession {
+	keyRefreshAt?: number
 	ip: string
 	id: string
 	uuid: string
@@ -63,7 +65,17 @@ interface SessionSocketAttachment {
 	registeredAt: number
 }
 
-type HbbsSocketAttachment = PendingSocketAttachment | SessionSocketAttachment
+interface RelayOffer {
+	nonce: string
+	targetId: string
+	relayServer: string
+	expiresAt: number
+	signedPk?: Uint8Array
+}
+
+type HbbsSocketAttachment = (PendingSocketAttachment | SessionSocketAttachment) & {
+	offer?: RelayOffer
+}
 
 const MAX_RENDEZVOUS_MESSAGE_BYTES = 64 * 1024
 const DEFAULT_RELAY_QUEUE_MESSAGES = 64
@@ -74,6 +86,7 @@ const DEFAULT_RELAY_BUFFERED_BYTES = 2 * 1024 * 1024
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_PENDING_CONNECTIONS = 256
 const PENDING_CONNECTION_TIMEOUT_MS = 30_000
+const RELAY_OFFER_TTL_MS = 15_000
 // RustDesk clients drop the rendezvous connection and reconnect once nothing
 // has been received for keep_alive * 1.5 seconds. Without a server heartbeat an
 // idle device therefore flaps offline every few minutes. Advertise a keep-alive
@@ -112,6 +125,21 @@ function readRelayAttachment(socket: WebSocket): RelaySocketAttachment | null {
 	return { role, connectedAt }
 }
 
+// Older Workers serialized RegisterPk.pk directly on the WebSocket.
+// A hibernated registration can outlive several Worker deployments.
+function registrationKey(value: unknown): string {
+	if (value instanceof Uint8Array && value.byteLength === 32) {
+		return bytesToBase64(value)
+	}
+	if (value instanceof ArrayBuffer && value.byteLength === 32) {
+		return bytesToBase64(new Uint8Array(value))
+	}
+	if (typeof value === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(value)) {
+		return value
+	}
+	return ''
+}
+
 function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 	const record = asRecord(socket.deserializeAttachment() as unknown)
 	if (!record) {
@@ -127,32 +155,14 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 		}
 	}
 
-	if (record.kind === 'session'
-		&& typeof record.ip === 'string'
-		&& typeof record.id === 'string'
-		&& typeof record.uuid === 'string'
-		&& typeof record.pk === 'string'
-		&& typeof record.registeredAt === 'number') {
-		return {
-			kind: 'session',
-			ip: record.ip,
-			id: record.id,
-			uuid: record.uuid,
-			pk: record.pk,
-			registeredAt: Number.isFinite(record.registeredAt)
-				? record.registeredAt
-				: 0,
-		}
-	}
-
-	// Read attachments written by versions before the explicit `kind` field.
+	// Attachments predating the kind field have the same id and uuid.
 	if (typeof record.id === 'string' && typeof record.uuid === 'string') {
 		return {
 			kind: 'session',
 			ip: typeof record.ip === 'string' ? record.ip : '',
 			id: record.id,
 			uuid: record.uuid,
-			pk: typeof record.pk === 'string' ? record.pk : '',
+			pk: registrationKey(record.pk),
 			registeredAt: typeof record.registeredAt === 'number'
 				&& Number.isFinite(record.registeredAt)
 				? record.registeredAt
@@ -588,6 +598,14 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				continue
 			}
 
+			if (meta.pk && meta.registeredAt === 0) {
+				// Persist the normalized key without changing reconnect ordering.
+				const stored = asRecord(webSocket.deserializeAttachment())
+				if (stored && typeof stored.pk !== 'string') {
+					webSocket.serializeAttachment({ ...stored, pk: meta.pk })
+					logEvent('restored binary registration key')
+				}
+			}
 			const existing = this.sessions.get(meta.id)
 			if (!existing || existing.registeredAt <= meta.registeredAt) {
 				this.sessions.set(meta.id, {
@@ -681,7 +699,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 				await this.handlePunchHoleRequest(msg.union.punchHoleRequest, ws)
 				break
 			case 'relayResponse':
-				this.handleRelayResponse(msg.union.relayResponse, ws)
+				this.handleRelayResponse(msg.union.relayResponse)
 				break
 			default:
 				// Clients also send messages this worker does not implement
@@ -774,8 +792,48 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	// RustDesk clients send RelayResponse, PunchHoleRequest and OnlineRequest on
 	// short-lived connections of their own, never on the registered long-lived
 	// one, so none of these handlers may require a registered socket.
-	handleRelayResponse(res: rendezvous.RelayResponse, _socket: WebSocket): void {
-		logEvent('relay response received', { version: res.version })
+	handleRelayResponse(res: rendezvous.RelayResponse): void {
+		// The controlled client replies over a fresh WebSocket. Match its opaque
+		// address to one live request, including after the DO has hibernated.
+		if (res.socketAddr.byteLength !== 18 || res.union.oneofKind !== 'id'
+			|| !/^[a-zA-Z0-9_-]{1,128}$/.test(res.uuid)) {
+			return
+		}
+		const nonce = bytesToBase64(res.socketAddr)
+		for (const controller of this.ctx.getWebSockets()) {
+			const state = controller.deserializeAttachment() as HbbsSocketAttachment | null
+			const offer = state?.offer
+			if (!state || !offer || offer.nonce !== nonce || offer.targetId !== res.union.id
+				|| offer.expiresAt <= Date.now() || !isOpen(controller)) {
+				continue
+			}
+
+			// Consume exactly once. Never send a client to a peer-supplied host.
+			delete state.offer
+			controller.serializeAttachment(state)
+			if (res.relayServer !== offer.relayServer) {
+				logEvent('relay override conflicts with allocated session')
+				this.sendPunchFailure(
+					controller,
+					'Clear the Relay Server override on the remote device',
+					rendezvous.PunchHoleResponse_Failure.OFFLINE,
+				)
+				return
+			}
+			this.sendRendezvous({
+				relayResponse: rendezvous.RelayResponse.create({
+					socketAddr: res.socketAddr,
+					uuid: res.uuid,
+					relayServer: offer.relayServer,
+					version: res.version.slice(0, 32),
+					union: offer.signedPk
+						? { oneofKind: 'pk', pk: offer.signedPk }
+						: { oneofKind: undefined },
+				}),
+			}, controller)
+			logEvent('relay offer confirmed')
+			return
+		}
 	}
 
 	handleRegisterPeer(req: rendezvous.RegisterPeer, socket: WebSocket): void {
@@ -819,53 +877,81 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			return
 		}
 
-		const socketAddr = crypto.getRandomValues(new Uint8Array(16))
-		const hbbrObjId = this.env.HBBR.newUniqueId()
-		const locationHint = readLocationHint(this.env.DO_LOCATION_HINT)
-		const hbbrStub = this.env.HBBR.get(hbbrObjId, {
-			locationHint,
-		})
-		logEvent('relay allocated', {
-			relayId: hbbrObjId.toString(),
-			locationHint,
-		})
-		this.ctx.waitUntil(hbbrStub.warmup().catch((error) => {
-			logEvent('relay warmup failed', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-		}))
-
-		const uuid = hbbrObjId.toString()
-		const relayServer = `${relayUrl}/ws/relay/${uuid}`
-		const targetRequestSent = this.sendRendezvous({
-			requestRelay: rendezvous.RequestRelay.create({
-				socketAddr,
-				id: targetId,
-				uuid,
-				relayServer,
-			}),
-		}, onlineSession.socket)
-
-		if (!targetRequestSent) {
-			this.sendPunchFailure(socket, 'target connection closed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
+		// RustDesk 1.5.5 ignores an unsolicited RequestRelay for an unknown
+		// session URL. Send a forced PunchHole so the target chooses the UUID
+		// and returns the relay it will actually join.
+		let signedPk: Uint8Array | undefined
+		if (this.env.KEY_PRIV !== undefined) {
+			if (!onlineSession.pk) {
+				// Ask the registered socket for its key. RustDesk retries the
+				// punch automatically, so let that retry use the fresh record.
+				const now = Date.now()
+				if (!onlineSession.keyRefreshAt || now - onlineSession.keyRefreshAt > RELAY_OFFER_TTL_MS) {
+					onlineSession.keyRefreshAt = now
+					logEvent('requesting fresh peer registration')
+					this.sendRendezvous({
+						registerPeerResponse: rendezvous.RegisterPeerResponse.create({ requestPk: true }),
+					}, onlineSession.socket)
+					return
+				}
+				this.sendPunchFailure(socket, 'Remote device has not supplied a valid public key',
+					rendezvous.PunchHoleResponse_Failure.OFFLINE)
+				return
+			}
+			try {
+				signedPk = await signPeerIdentity(targetId, onlineSession.pk, this.env.KEY_PRIV, relayKey)
+			} catch {
+				logEvent('peer identity signing failed')
+				this.sendPunchFailure(
+					socket,
+					'Unable to verify server signing key',
+					rendezvous.PunchHoleResponse_Failure.OFFLINE,
+				)
+				return
+			}
+		}
+		const state = readHbbsAttachment(socket)
+		if (!state || !isOpen(socket)) {
+			return
+		}
+		if (this.sessions.get(targetId) !== onlineSession) {
+			this.sendPunchFailure(socket, 'target connection changed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
 			return
 		}
 
-		this.sendRendezvous({
-			relayResponse: rendezvous.RelayResponse.create({
-				socketAddr,
-				uuid,
-				relayServer,
-				version: '1.4.3',
-			}),
-		}, socket)
+		// The address is echoed verbatim. Use RustDesk's 18-byte IPv6 form
+		// with a documentation prefix and 112 random bits, never a real IP.
+		const socketAddr = crypto.getRandomValues(new Uint8Array(18))
+		socketAddr.set([0x20, 0x01, 0x0d, 0xb8])
+		const hbbrObjId = this.env.HBBR.newUniqueId()
+		const relayServer = `${relayUrl}/ws/relay/${hbbrObjId.toString()}`
+		const offer: RelayOffer = {
+			nonce: bytesToBase64(socketAddr),
+			targetId,
+			relayServer,
+			expiresAt: Date.now() + RELAY_OFFER_TTL_MS,
+			signedPk,
+		}
+		// A retry on the same controller socket supersedes its old offer.
+		socket.serializeAttachment({ ...state, offer })
+		const sent = this.sendRendezvous({
+			punchHole: rendezvous.PunchHole.create({ socketAddr, relayServer, forceRelay: true }),
+		}, onlineSession.socket)
+		if (!sent) {
+			socket.serializeAttachment(state)
+			this.sendPunchFailure(socket, 'target connection closed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
+			return
+		}
+		logEvent('forced relay offered')
+		const hbbr = this.env.HBBR.get(hbbrObjId, { locationHint: readLocationHint(this.env.DO_LOCATION_HINT) })
+		this.ctx.waitUntil(hbbr.warmup().catch(() => logEvent('relay warmup failed')))
 	}
 
 	/** Returns true when the socket ended up registered. */
 	handleRegisterPk(req: rendezvous.RegisterPk, socket: WebSocket): boolean {
 		const peerId = req.id.trim()
 		const peerUuid = new TextDecoder().decode(req.uuid)
-		const peerPk = bytesToBase64(req.pk)
+		const peerPk = registrationKey(req.pk)
 		if (!isValidPeerId(peerId)) {
 			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.INVALID_ID_FORMAT)
 			closeSocket(socket, 4004, 'invalid peer id')

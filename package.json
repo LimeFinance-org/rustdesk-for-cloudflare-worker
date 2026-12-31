@@ -7,14 +7,14 @@
 	},
 	"dependencies": {
 		"@protobuf-ts/runtime": "^2.11.1",
-		"hono": "^4.10.4"
+		"hono": "^4.13.27"
 	},
 	"devDependencies": {
-		"@cloudflare/vitest-plugin": "^1.1.2",
+		"@cloudflare/vitest-plugin": "^1.13.0",
 		"@types/node": "^26.4.0",
 		"typescript": "5.8.3",
-		"vitest": "^4.1.11",
-		"wrangler": "^4.127.1"
+		"vitest": "^4.1.12",
+		"wrangler": "^4.176.0"
 	},
 	"scripts": {
 		"cf-typegen": "wrangler types",

@@ -20,7 +20,7 @@ Verified with RustDesk client 1.4.9 (works with 1.4.3+). Based on [lichon/hbbs-w
 
 ## Deploy
 
-Prerequisites: a free [Cloudflare account](https://dash.cloudflare.com/sign-up) with your domain hosted in it, and Node.js ≥ 18.
+Prerequisites: a free [Cloudflare account](https://dash.cloudflare.com/sign-up) with your domain hosted in it, and Node.js ≥ 22.19.0.
 
 > ⚠️ The default `workers.dev` domain is blocked in **Mainland China** — bind your own domain.
 
@@ -59,7 +59,7 @@ RustDesk → Settings → Network → unlock advanced settings:
 |---|---|
 | **Use WebSocket** | ✅ enabled |
 | ID Server | your domain (no port, no scheme) |
-| Relay Server | your domain |
+| Relay Server | Leave blank so the controlled device uses the session URL offered by the Worker |
 | API Server | `https://your-domain` (https required) |
 | Key | the `key` from `config.json` |
 
@@ -85,7 +85,8 @@ npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
 ## Security
 
 - All traffic runs over wss (TLS); the Worker only forwards WebSocket frames
-- Relay requests must present the `key`; this project key is a Relay admission secret, not the native hbbs server public key
+- By default, `key` is a shared relay credential. Existing installations can keep using it without a signing key.
+- To sign the registered device identity with an existing RustDesk Ed25519 keypair, use its Base64 public key as `key` on the Worker and both clients. Store the matching private key only as a Worker secret with `npx wrangler secret put KEY_PRIV -c wrangler.local.json`. It accepts a Base64 seed, a Base64 64-byte keypair or PKCS#8. When configured, a mismatched key stops the handshake. Anyone with the public key can satisfy the relay admission check in this mode.
 - Max 100 online IDs by default (anti-abuse); adjust with `npx wrangler secret put MAX_SESSIONS`
 - Also set a strong password or 2FA on the controlled device
 
@@ -94,6 +95,7 @@ npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
 | Symptom | Fix |
 |---|---|
 | Client never shows "Ready" | API Server must start with `https://`; check the client log shows `wss://` |
+| Ready but stuck on a black screen | On RustDesk 1.5.5, clear the Relay Server override and check the logs for `relay offer confirmed` and two `relay socket assigned` events for the same session. |
 | Online but disconnects on connect | Both sides' Key must match the `key` in `config.json`; check `npm run tail` for `relay auth failed` |
 | Cannot connect from Mainland China | Bind your own domain (`workers.dev` is blocked); normal Workers cannot guarantee a Mainland China PoP or fixed China IP, so keep `locationHint: "apac"` and benchmark your ISP path |
 | Everything suddenly fails | Free quota exhausted; resets daily at 00:00 UTC |
