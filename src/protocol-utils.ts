@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 export const MAX_PEER_ID_LENGTH = 64
 export const MAX_ONLINE_QUERY_PEERS = 4096
 export type LocationHint =
@@ -23,6 +25,14 @@ export function readLocationHint(value: string | undefined): LocationHint {
 	return candidate && LOCATION_HINTS.has(candidate) ? candidate : 'apac'
 }
 
+export function readOptionalLocationHint(value: string | undefined): LocationHint | undefined {
+	const candidate = value?.trim().toLowerCase()
+	if (!candidate || candidate === 'auto') {
+		return undefined
+	}
+	return LOCATION_HINTS.has(candidate as LocationHint) ? candidate as LocationHint : undefined
+}
+
 export function isValidPeerId(peerId: string): boolean {
 	return peerId.length >= 2
 		&& peerId.length <= MAX_PEER_ID_LENGTH
@@ -39,8 +49,7 @@ export function packOnlineStates(
 			continue
 		}
 
-		const byteIndex = Math.floor(i / 8)
-		states[byteIndex] |= 0x01 << (7 - (i % 8))
+		states[i >> 3] |= 0x80 >> (i & 7)
 	}
 	return states
 }
@@ -91,11 +100,28 @@ export function normalizeRelayBaseUrl(
 		if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
 			return null
 		}
+		url.search = ''
+		url.hash = ''
 		url.pathname = url.pathname.replace(/\/+$/, '')
 		return url.toString().replace(/\/$/, '')
 	} catch {
 		return null
 	}
+}
+
+export function sha256Sync(value: string): Uint8Array {
+	return new Uint8Array(createHash('sha256').update(value).digest())
+}
+
+/**
+ * Synchronous constant-time secret check against a pre-hashed expected secret.
+ * Hashing both sides to 32 bytes prevents secret length from being observable.
+ */
+export function timingSafeSecretEqualSync(
+	provided: string,
+	expectedHash: Uint8Array,
+): boolean {
+	return crypto.subtle.timingSafeEqual(sha256Sync(provided), expectedHash)
 }
 
 /**
@@ -106,16 +132,9 @@ export async function timingSafeSecretEqual(
 	provided: string,
 	expected: string,
 ): Promise<boolean> {
-	const encoder = new TextEncoder()
 	const [providedHash, expectedHash] = await Promise.all([
-		crypto.subtle.digest('SHA-256', encoder.encode(provided)),
-		crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+		crypto.subtle.digest('SHA-256', textEncoder.encode(provided)),
+		crypto.subtle.digest('SHA-256', textEncoder.encode(expected)),
 	])
-	const left = new Uint8Array(providedHash)
-	const right = new Uint8Array(expectedHash)
-	let difference = 0
-	for (let i = 0; i < left.length; i++) {
-		difference |= left[i] ^ right[i]
-	}
-	return difference === 0
+	return crypto.subtle.timingSafeEqual(providedHash, expectedHash)
 }

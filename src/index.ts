@@ -1,60 +1,105 @@
-import { Hono } from 'hono'
 import { Hbbs as Hbbs_, Hbbr as Hbbr_ } from './hbbs'
 import type { WorkerEnv } from './env'
-import { readLocationHint } from './protocol-utils'
+import { readLocationHint, readOptionalLocationHint } from './protocol-utils'
 import { isWebSocketUpgrade, upgradeRequiredResponse } from './websocket'
 
 export class Hbbs extends Hbbs_ { }
 export class Hbbr extends Hbbr_ { }
 
-const app = new Hono<{ Bindings: WorkerEnv }>()
-
 const REPO_URL = 'https://github.com/LimeFinance-org/rustdesk-for-cloudflare-worker'
+const RELAY_PATH_PREFIX = '/ws/relay/'
 
-// Humans hitting the domain get redirected to the project page.
-app.get('/', (c) => c.redirect(REPO_URL, 302))
+function redirectToRepo(): Response {
+	return Response.redirect(REPO_URL, 302)
+}
 
-app.get('/healthz', (c) => c.json({ ok: true, service: 'rustdesk-relay' }))
+export default {
+	async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+		try {
+			const { pathname } = new URL(request.url)
 
-app.get('/ws/id', async (c) => {
-	if (!isWebSocketUpgrade(c.req.raw)) {
-		return upgradeRequiredResponse()
-	}
+			if (pathname === '/ws/id') {
+				if (request.method !== 'GET') {
+					return redirectToRepo()
+				}
+				if (!isWebSocketUpgrade(request)) {
+					return upgradeRequiredResponse()
+				}
 
-	const hbbsId = c.env.HBBS.idFromName('hbbs')
-	const hbbsObj = c.env.HBBS.get(hbbsId, {
-		locationHint: readLocationHint(c.env.DO_LOCATION_HINT),
-	})
-	return hbbsObj.fetch(c.req.raw)
-})
+				const hbbsId = env.HBBS.idFromName('hbbs')
+				const hbbsObj = env.HBBS.get(hbbsId, {
+					locationHint: readLocationHint(env.DO_LOCATION_HINT),
+				})
+				return await hbbsObj.fetch(request)
+			}
 
-app.get('/ws/relay/:session', async (c) => {
-	if (!isWebSocketUpgrade(c.req.raw)) {
-		return upgradeRequiredResponse()
-	}
+			if (pathname === '/ws/relay' || pathname === RELAY_PATH_PREFIX) {
+				if (request.method !== 'GET') {
+					return redirectToRepo()
+				}
+				if (!isWebSocketUpgrade(request)) {
+					return upgradeRequiredResponse()
+				}
+				return new Response('missing relay session; clear Relay Server override on client', {
+					status: 400,
+				})
+			}
 
-	const session = c.req.param('session')
-	if (!session || session.length > 256) {
-		return c.text('invalid request', 400)
-	}
+			if (pathname.startsWith(RELAY_PATH_PREFIX)) {
+				if (request.method !== 'GET') {
+					return redirectToRepo()
+				}
+				const session = pathname.slice(RELAY_PATH_PREFIX.length)
+				if (!session || session.includes('/')) {
+					return redirectToRepo()
+				}
+				if (!isWebSocketUpgrade(request)) {
+					return upgradeRequiredResponse()
+				}
+				if (session.length > 256) {
+					return new Response('invalid request', { status: 400 })
+				}
 
-	let hbbrId: DurableObjectId
-	try {
-		hbbrId = c.env.HBBR.idFromString(session)
-	} catch {
-		return c.text('invalid session', 400)
-	}
+				let hbbrId: DurableObjectId
+				try {
+					hbbrId = env.HBBR.idFromString(session)
+				} catch {
+					return new Response('invalid session', { status: 400 })
+				}
 
-	const hbbrObj = c.env.HBBR.get(hbbrId)
-	return hbbrObj.fetch(c.req.raw)
-})
+				// By default, omit locationHint on per-session HBBR creation so
+				// Cloudflare places the relay right at the connecting peer's
+				// nearest DO-capable edge PoP, avoiding cross-region detours.
+				const relayHint = readOptionalLocationHint(env.RELAY_LOCATION_HINT)
+				const hbbrObj = relayHint
+					? env.HBBR.get(hbbrId, { locationHint: relayHint })
+					: env.HBBR.get(hbbrId)
+				return await hbbrObj.fetch(request)
+			}
 
-app.all('/api/*', (c) => {
-	// The WebSocket-only worker intentionally does not implement RustDesk Pro APIs.
-	return c.json({ error: 'API endpoint not implemented' }, 404)
-})
+			if (pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
+				if (request.method === 'HEAD') {
+					return new Response(null, {
+						status: 200,
+						headers: { 'Content-Type': 'application/json; charset=utf-8' },
+					})
+				}
+				return Response.json({ ok: true, service: 'rustdesk-relay' })
+			}
 
-// Any other unmatched path also goes to the project page.
-app.notFound((c) => c.redirect(REPO_URL, 302))
+			if (pathname === '/api' || pathname.startsWith('/api/')) {
+				// The WebSocket-only worker intentionally does not implement RustDesk Pro APIs.
+				return Response.json({ error: 'API endpoint not implemented' }, { status: 404 })
+			}
 
-export default app
+			// Humans hitting the domain or any unmatched path get redirected to the project page.
+			return redirectToRepo()
+		} catch (error) {
+			console.error(JSON.stringify({
+				message: 'unhandled worker error',
+				error: error instanceof Error ? error.message : String(error),
+			}))
+			return Response.json({ error: 'Internal server error' }, { status: 500 })
+		}
+	},
+} satisfies ExportedHandler<WorkerEnv>

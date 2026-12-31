@@ -16,4 +16,5 @@ export type WorkerEnv = Env & {
 	RELAY_HANDSHAKE_TIMEOUT_MS?: string
 	MAX_PENDING_CONNECTIONS?: string
 	DO_LOCATION_HINT?: string
+	RELAY_LOCATION_HINT?: string
 }

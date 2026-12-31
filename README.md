@@ -10,13 +10,13 @@
 
 RustDesk clients have a built-in "Use WebSocket" mode. This project runs the signaling (`/ws/id`) and relay (`/ws/relay`) services on Cloudflare Workers, so you only need a free Cloudflare account and a domain.
 
-Verified with RustDesk client 1.4.9 (works with 1.4.3+). Based on [lichon/hbbs-worker](https://github.com/lichon/hbbs-worker).
+Verified with RustDesk client 1.4.9 and 1.5.5 (works with 1.4.3+). Based on [lichon/hbbs-worker](https://github.com/lichon/hbbs-worker).
 
 ## Limits
 
 - All connections go through the relay (WebSocket mode has no P2P hole punching)
 - Free quota: plenty for light/medium daily use; heavy full-day video streaming ≈ 10 h/day
-- Extra latency vs. native hbbr: typically +50–150 ms
+- Extra latency vs. native hbbr: typically +30–120 ms depending on your ISP path to Cloudflare's edge
 
 ## Deploy
 
@@ -39,11 +39,13 @@ The generated `config.json` (gitignored, never committed):
 {
 	"domain": "rust.example.com",
 	"key": "a-random-string-20+chars",
-	"locationHint": "apac"
+	"locationHint": "apac",
+	"relayLocationHint": "auto"
 }
 ```
 
-`locationHint` defaults to `apac` for China/APAC users. `apac-ne` and `apac-se` are also available. This is a best-effort Durable Object placement hint, not a country-specific IP, and an existing Durable Object will not move automatically after changing it.
+- `locationHint` defaults to `apac` for the shared `HBBS` signaling Durable Object (`apac-ne` and `apac-se` are also available). An existing `HBBS` Durable Object will not move automatically after changing it.
+- `relayLocationHint` defaults to `auto`: each remote session's `HBBR` Durable Object is created automatically at the nearest DO-capable Cloudflare PoP to the connecting peer instead of detouring through a fixed region (especially helpful when ISP Anycast lands in HKG/NRT/SIN/SJC). Set it to a specific region (e.g. `apac-ne`) only if you want to pin relay sessions manually.
 
 Verify (replace the domain; a `101` response means it works):
 
@@ -67,19 +69,23 @@ The controlled side shows **"Ready"** when registered. Server logs: `npm run tai
 
 ## Multiple sessions and performance
 
-- Every remote connection gets its own HBBR Durable Object. Relay frame buffers are not shared between sessions, so a slow session cannot mix with or directly block another session.
-- The single named HBBS Durable Object handles signaling, online checks, and relay setup only. Remote data frames are forwarded by the per-session HBBR objects, so multiple remote sessions can run concurrently.
-- `MAX_SESSIONS` limits online device IDs, not active remote sessions. Each HBBR session accepts exactly two WebSockets, one from each endpoint.
-- The default per-relay send-buffer limit is 2 MiB, balancing interactive latency with memory use across concurrent sessions. Increasing it without measuring can make concurrency worse.
+- Every remote connection gets its own `HBBR` Durable Object instantiated near the connecting peer's edge PoP by default (`RELAY_LOCATION_HINT=auto`), avoiding cross-region backbone detours and keeping session buffers completely isolated.
+- The single named `HBBS` Durable Object handles signaling, online checks, and relay setup only. Remote data frames are forwarded synchronously on a zero-allocation hot path inside each per-session `HBBR`.
+- `MAX_SESSIONS` limits online device IDs, not active remote sessions. Each `HBBR` session accepts exactly two WebSockets, one from each endpoint.
+- The default per-relay send-buffer limit is 4 MiB, balancing interactive latency with high-resolution keyframe and file-transfer headroom on high-BDP links.
 
 If many clients connect at the same time, tune these optional settings after testing (they are regular string settings and can also be set in the Cloudflare Dashboard under Variables):
 
 ```bash
-# Consider 4194304 for large-screen/file-transfer throughput; keep 2097152 for interactive use
+# Default 4194304 (4 MiB); lower to 2097152 for tighter memory on high concurrency
 npx wrangler secret put MAX_RELAY_BUFFERED_BYTES -c wrangler.local.json
 
 # Only limits sockets that have not completed registration; it does not limit active relays
 npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
+
+# Optional: pin per-session HBBR placement via "relayLocationHint" in config.json (preferred so vars stay in sync;
+# if set as a secret instead, delete the secret before switching back to "auto")
+npx wrangler secret delete RELAY_LOCATION_HINT -c wrangler.local.json
 ```
 
 ## Security
@@ -96,8 +102,8 @@ npx wrangler secret put MAX_PENDING_CONNECTIONS -c wrangler.local.json
 |---|---|
 | Client never shows "Ready" | API Server must start with `https://`; check the client log shows `wss://` |
 | Ready but stuck on a black screen | On RustDesk 1.5.5, clear the Relay Server override and check the logs for `relay offer confirmed` and two `relay socket assigned` events for the same session. |
-| Online but disconnects on connect | Both sides' Key must match the `key` in `config.json`; check `npm run tail` for `relay auth failed` |
-| Cannot connect from Mainland China | Bind your own domain (`workers.dev` is blocked); normal Workers cannot guarantee a Mainland China PoP or fixed China IP, so keep `locationHint: "apac"` and benchmark your ISP path |
+| Online but disconnects on connect | Both sides' Key must match the `key` in `config.json`; check `npm run tail` for `relay authentication failed` |
+| Cannot connect from Mainland China | Bind your own domain (`workers.dev` is blocked); normal Workers cannot guarantee a Mainland China PoP, and default `relayLocationHint: "auto"` places each relay session at your actual ingress edge PoP |
 | Everything suddenly fails | Free quota exhausted; resets daily at 00:00 UTC |
 
 ## License

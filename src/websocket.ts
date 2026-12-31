@@ -28,6 +28,12 @@ export function closeSocket(
 	try {
 		socket.close(code, reason)
 	} catch {
-		// The runtime may close a socket between the readyState check and close().
+		if (code !== 1000 && socket.readyState === 1) {
+			try {
+				socket.close(1000, reason)
+			} catch {
+				// The runtime may close a socket between the readyState check and close().
+			}
+		}
 	}
 }

@@ -4,8 +4,12 @@ import {
 	normalizeRelayBaseUrl,
 	packOnlineStates,
 	readLocationHint,
+	readOptionalLocationHint,
+	sha256Sync,
 	timingSafeSecretEqual,
+	timingSafeSecretEqualSync,
 } from '../src/protocol-utils'
+import { closeSocket } from '../src/websocket'
 
 describe('protocol utilities', () => {
 	it('packs online states using integer byte indexes', () => {
@@ -35,5 +39,44 @@ describe('protocol utilities', () => {
 	it('compares relay secrets correctly', async () => {
 		expect(await timingSafeSecretEqual('same-secret', 'same-secret')).toBe(true)
 		expect(await timingSafeSecretEqual('same-secret', 'different-secret')).toBe(false)
+	})
+
+	it('parses optional relay location hints and strips URL query/hash', () => {
+		expect(readOptionalLocationHint(undefined)).toBeUndefined()
+		expect(readOptionalLocationHint('')).toBeUndefined()
+		expect(readOptionalLocationHint('auto')).toBeUndefined()
+		expect(readOptionalLocationHint('AUTO')).toBeUndefined()
+		expect(readOptionalLocationHint('unknown')).toBeUndefined()
+		expect(readOptionalLocationHint('  apac-ne ')).toBe('apac-ne')
+		expect(readOptionalLocationHint('WNAM')).toBe('wnam')
+		expect(normalizeRelayBaseUrl('https://relay.example.test/?a=1#frag', '')).toBe('wss://relay.example.test')
+	})
+
+	it('verifies secrets synchronously with pre-hashed digests', () => {
+		const expectedHash = sha256Sync('correct-horse-battery-staple')
+		expect(timingSafeSecretEqualSync('correct-horse-battery-staple', expectedHash)).toBe(true)
+		expect(timingSafeSecretEqualSync('wrong', expectedHash)).toBe(false)
+		expect(timingSafeSecretEqualSync('', expectedHash)).toBe(false)
+	})
+
+	it('falls back to close code 1000 when a runtime rejects a non-1000 close code', () => {
+		const calls: Array<[number, string]> = []
+		const mockSocket = {
+			readyState: 1,
+			close(code: number, reason: string) {
+				calls.push([code, reason])
+				if (code !== 1000) {
+					throw new Error('unsupported close code')
+				}
+				mockSocket.readyState = 3
+			},
+		}
+
+		closeSocket(mockSocket as unknown as WebSocket, 1012, 'restarting')
+		expect(calls).toEqual([
+			[1012, 'restarting'],
+			[1000, 'restarting'],
+		])
+		expect(mockSocket.readyState).toBe(3)
 	})
 })

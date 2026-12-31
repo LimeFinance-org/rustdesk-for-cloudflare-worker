@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import * as rendezvous from './hbbs-rendezvous'
 import type { WorkerEnv } from './env'
-import { signPeerIdentity } from './identity'
+import { PeerIdentitySigner } from './identity'
 import {
 	bytesToBase64,
 	isValidPeerId,
@@ -9,9 +9,10 @@ import {
 	messageByteLength,
 	normalizeRelayBaseUrl,
 	packOnlineStates,
-	readLocationHint,
+	readOptionalLocationHint,
 	readPositiveInteger,
-	timingSafeSecretEqual,
+	sha256Sync,
+	timingSafeSecretEqualSync,
 } from './protocol-utils'
 import {
 	closeSocket,
@@ -35,6 +36,8 @@ type RelayRole = 'pending' | 'initiator' | 'acceptor'
 interface RelaySocketAttachment {
 	role: RelayRole
 	connectedAt: number
+	uuid?: string
+	paired?: boolean
 }
 
 type BufferedWebSocket = WebSocket & {
@@ -73,16 +76,19 @@ interface RelayOffer {
 	signedPk?: Uint8Array
 }
 
-type HbbsSocketAttachment = (PendingSocketAttachment | SessionSocketAttachment) & {
+type HbbsBaseAttachment = PendingSocketAttachment | SessionSocketAttachment
+type HbbsSocketAttachment = HbbsBaseAttachment & {
 	offer?: RelayOffer
 }
 
 const MAX_RENDEZVOUS_MESSAGE_BYTES = 64 * 1024
+const MAX_PEER_UUID_BYTES = 256
+const RELAY_UUID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/
 const DEFAULT_RELAY_QUEUE_MESSAGES = 64
 const DEFAULT_RELAY_QUEUE_BYTES = 4 * 1024 * 1024
-// Keep the per-relay send buffer bounded so one slow viewer cannot consume
-// memory that should remain available for other concurrent relay sessions.
-const DEFAULT_RELAY_BUFFERED_BYTES = 2 * 1024 * 1024
+// Keep the per-relay send buffer bounded while giving high-BDP links enough
+// headroom for 4K keyframes and file-transfer bursts without spurious drops.
+const DEFAULT_RELAY_BUFFERED_BYTES = 4 * 1024 * 1024
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_PENDING_CONNECTIONS = 256
 const PENDING_CONNECTION_TIMEOUT_MS = 30_000
@@ -97,6 +103,22 @@ const HBBS_KEEP_ALIVE_SECONDS = 90
 const HBBS_HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_FRAME = new ArrayBuffer(0)
 const ORIGIN_STORAGE_KEY = 'hbbs.origin'
+// Bypass Durable Object input/output gates on non-critical alarm and origin
+// persistence calls (which are already serialized in JS) so WebSocket upgrades,
+// signaling replies, and remote-control frames never stall waiting on disk flush.
+const UNGATED_ALARM_OPTIONS: DurableObjectSetAlarmOptions = {
+	allowConcurrency: true,
+	allowUnconfirmed: true,
+}
+const UNGATED_GET_ALARM_OPTIONS: DurableObjectGetAlarmOptions = {
+	allowConcurrency: true,
+}
+const UNGATED_PUT_OPTIONS: DurableObjectPutOptions = {
+	allowConcurrency: true,
+	allowUnconfirmed: true,
+}
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+const utf8LossyDecoder = new TextDecoder('utf-8')
 
 function logEvent(message: string, fields: Record<string, string | number | boolean> = {}): void {
 	console.log(JSON.stringify({ message, ...fields }))
@@ -122,7 +144,18 @@ function readRelayAttachment(socket: WebSocket): RelaySocketAttachment | null {
 		return null
 	}
 
-	return { role, connectedAt }
+	const uuid = typeof record.uuid === 'string' && record.uuid.length > 0
+		? record.uuid
+		: undefined
+	const paired = record.paired === true ? true : undefined
+	const attachment: RelaySocketAttachment = { role, connectedAt }
+	if (uuid) {
+		attachment.uuid = uuid
+	}
+	if (paired) {
+		attachment.paired = true
+	}
+	return attachment
 }
 
 // Older Workers serialized RegisterPk.pk directly on the WebSocket.
@@ -140,24 +173,51 @@ function registrationKey(value: unknown): string {
 	return ''
 }
 
+function readRelayOffer(value: unknown): RelayOffer | undefined {
+	const record = asRecord(value)
+	if (!record) {
+		return undefined
+	}
+	if (typeof record.nonce !== 'string'
+		|| typeof record.targetId !== 'string'
+		|| typeof record.relayServer !== 'string'
+		|| typeof record.expiresAt !== 'number'
+		|| !Number.isFinite(record.expiresAt)) {
+		return undefined
+	}
+	let signedPk: Uint8Array | undefined
+	if (record.signedPk instanceof Uint8Array) {
+		signedPk = record.signedPk
+	} else if (record.signedPk instanceof ArrayBuffer) {
+		signedPk = new Uint8Array(record.signedPk)
+	}
+	return {
+		nonce: record.nonce,
+		targetId: record.targetId,
+		relayServer: record.relayServer,
+		expiresAt: record.expiresAt,
+		signedPk,
+	}
+}
+
 function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 	const record = asRecord(socket.deserializeAttachment() as unknown)
 	if (!record) {
 		return null
 	}
+	const offer = readRelayOffer(record.offer)
 
 	if (record.kind === 'pending'
 		&& typeof record.connectedAt === 'number'
 		&& Number.isFinite(record.connectedAt)) {
-		return {
-			kind: 'pending',
-			connectedAt: record.connectedAt,
-		}
+		return offer
+			? { kind: 'pending', connectedAt: record.connectedAt, offer }
+			: { kind: 'pending', connectedAt: record.connectedAt }
 	}
 
 	// Attachments predating the kind field have the same id and uuid.
 	if (typeof record.id === 'string' && typeof record.uuid === 'string') {
-		return {
+		const base: SessionSocketAttachment = {
 			kind: 'session',
 			ip: typeof record.ip === 'string' ? record.ip : '',
 			id: record.id,
@@ -168,21 +228,66 @@ function readHbbsAttachment(socket: WebSocket): HbbsSocketAttachment | null {
 				? record.registeredAt
 				: 0,
 		}
+		return offer ? { ...base, offer } : base
 	}
 
 	return null
 }
 
-function identityMatches(session: HbbsSession, uuid: string): boolean {
-	if (session.uuid && uuid && session.uuid !== uuid) {
-		return false
+function stripOffer(attachment: HbbsSocketAttachment): HbbsBaseAttachment {
+	if (attachment.kind === 'pending') {
+		return {
+			kind: 'pending',
+			connectedAt: attachment.connectedAt,
+		}
 	}
-	return true
+	return {
+		kind: 'session',
+		ip: attachment.ip,
+		id: attachment.id,
+		uuid: attachment.uuid,
+		pk: attachment.pk,
+		registeredAt: attachment.registeredAt,
+	}
+}
+
+// Desktop clients send UTF-8 machine IDs; Android/iOS fall back to raw 32-byte
+// binary public keys. Preserve valid UTF-8 strings verbatim for compatibility
+// with hibernated attachments and encode non-UTF-8 binary UUIDs losslessly.
+function decodePeerUuid(raw: Uint8Array): string {
+	if (raw.byteLength === 0) {
+		return ''
+	}
+	try {
+		return utf8FatalDecoder.decode(raw)
+	} catch {
+		return `b64:${bytesToBase64(raw)}`
+	}
+}
+
+function identityMatches(
+	session: HbbsSession,
+	incomingUuid: string,
+	rawUuid: Uint8Array,
+): boolean {
+	if (!session.uuid) {
+		return true
+	}
+	if (session.uuid === incomingUuid) {
+		return true
+	}
+	// Backwards compatibility with sockets hibernated before lossless binary
+	// UUID encoding (older Workers replaced invalid UTF-8 bytes with U+FFFD).
+	if (session.uuid.includes('\uFFFD') && rawUuid.byteLength > 0) {
+		return utf8LossyDecoder.decode(rawUuid) === session.uuid
+	}
+	return false
 }
 
 function safeCloseCode(code: number): number {
-	return code >= 1000 && code <= 4999 && code !== 1004 && code !== 1005
-		&& code !== 1006 && code !== 1015
+	return Number.isInteger(code)
+		&& ((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006)
+			|| (code >= 3000 && code <= 4999))
 		? code
 		: 1000
 }
@@ -190,35 +295,137 @@ function safeCloseCode(code: number): number {
 export class Hbbr extends DurableObject<WorkerEnv> {
 	private initiator: WebSocket | undefined
 	private acceptor: WebSocket | undefined
+	private sessionUuid = ''
 	private pendingFromInitiator: RelayMessage[] = []
 	private pendingFromAcceptor: RelayMessage[] = []
 	private pendingFromInitiatorBytes = 0
 	private pendingFromAcceptorBytes = 0
-	private relayHandshakeQueue: Promise<void> = Promise.resolve()
+	private closed = false
+	private wasPaired = false
+	private partnerMissing = false
+	private handshakeAlarmScheduled = false
+	private alarmMayExistInStorage = false
+	private handshakeDeadlineAt = 0
+	private alarmOpSeq = 0
+	private alarmChain: Promise<void> = Promise.resolve()
+	private readonly maxQueueMessages: number
+	private readonly maxQueueBytes: number
+	private readonly maxBufferedBytes: number
+	private readonly handshakeTimeoutMs: number
+	private expectedKeyRaw = ''
+	private expectedKeyHash: Uint8Array | null = null
 
 	constructor(ctx: DurableObjectState, env: WorkerEnv) {
 		super(ctx, env)
 
+		this.maxQueueMessages = readPositiveInteger(
+			env.MAX_RELAY_QUEUE_MESSAGES,
+			DEFAULT_RELAY_QUEUE_MESSAGES,
+			1,
+			1024,
+		)
+		this.maxQueueBytes = readPositiveInteger(
+			env.MAX_RELAY_QUEUE_BYTES,
+			DEFAULT_RELAY_QUEUE_BYTES,
+			64 * 1024,
+			64 * 1024 * 1024,
+		)
+		this.maxBufferedBytes = readPositiveInteger(
+			env.MAX_RELAY_BUFFERED_BYTES,
+			DEFAULT_RELAY_BUFFERED_BYTES,
+			64 * 1024,
+			64 * 1024 * 1024,
+		)
+		this.handshakeTimeoutMs = readPositiveInteger(
+			env.RELAY_HANDSHAKE_TIMEOUT_MS,
+			DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS,
+			5_000,
+			5 * 60 * 1_000,
+		)
+
+		let earliestConnectedAt = Infinity
+		let hasLiveSocket = false
+		let hasAnyAttachedSocket = false
+		let authenticatedPeerClosed = false
+
 		for (const socket of ctx.getWebSockets()) {
 			const attachment = readRelayAttachment(socket)
+			const isLive = socket.readyState < 2
 			if (!attachment) {
-				closeSocket(socket, 4002, 'invalid relay state')
+				if (isLive) {
+					closeSocket(socket, 4002, 'invalid relay state')
+				}
 				continue
 			}
 
-			if (attachment.role === 'initiator' && !this.initiator) {
-				this.initiator = socket
-				continue
+			hasAnyAttachedSocket = true
+			if (attachment.paired || attachment.role === 'acceptor') {
+				this.wasPaired = true
 			}
-			if (attachment.role === 'acceptor' && !this.acceptor) {
-				this.acceptor = socket
+
+			if (attachment.role === 'initiator') {
+				if (!this.initiator) {
+					this.initiator = socket
+					if (!this.sessionUuid && attachment.uuid) {
+						this.sessionUuid = attachment.uuid
+					}
+				} else if (isLive) {
+					closeSocket(socket, 4002, 'relay session is full')
+				}
+				if (!isLive) {
+					authenticatedPeerClosed = true
+				}
+			} else if (attachment.role === 'acceptor') {
+				if (!this.acceptor) {
+					this.acceptor = socket
+					if (!this.sessionUuid && attachment.uuid) {
+						this.sessionUuid = attachment.uuid
+					}
+				} else if (isLive) {
+					closeSocket(socket, 4002, 'relay session is full')
+				}
+				if (!isLive) {
+					authenticatedPeerClosed = true
+				}
+			}
+
+			if (!isLive) {
 				continue
 			}
 
-			// More than one socket with the same role, or a third socket, is not a
-			// valid relay session.
-			if (attachment.role !== 'pending') {
-				closeSocket(socket, 4002, 'relay session is full')
+			hasLiveSocket = true
+			if (attachment.connectedAt < earliestConnectedAt) {
+				earliestConnectedAt = attachment.connectedAt
+			}
+		}
+
+		if (this.initiator && this.acceptor) {
+			this.wasPaired = true
+		}
+
+		// Do not eagerly close the surviving socket inside constructor(): when
+		// the DO wakes from hibernation for webSocketClose(ws, code), closing
+		// here would clobber the peer's close code with 1000 before
+		// webSocketClose runs. Record partnerMissing instead so fetch(),
+		// webSocketMessage(), and handleRequestRelay() tear down immediately if
+		// another event arrives first, while webSocketClose preserves code.
+		if (authenticatedPeerClosed || (this.wasPaired && !(isOpen(this.initiator) && isOpen(this.acceptor)))) {
+			this.partnerMissing = true
+		}
+
+		if (!this.wasPaired) {
+			if (hasLiveSocket) {
+				// An unpaired relay already scheduled its handshake alarm on first
+				// connect; preserve that deadline across hibernation instead of
+				// resetting/extending it on subsequent connections.
+				this.handshakeDeadlineAt = earliestConnectedAt + this.handshakeTimeoutMs
+				this.handshakeAlarmScheduled = true
+				this.alarmMayExistInStorage = true
+			} else if (hasAnyAttachedSocket) {
+				// A closing unpaired socket may still be returned with readyState >= 2;
+				// record that an alarm may exist so a late fetch() before webSocketClose
+				// still deletes it.
+				this.alarmMayExistInStorage = true
 			}
 		}
 	}
@@ -231,25 +438,31 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		if (!isWebSocketUpgrade(req)) {
 			return upgradeRequiredResponse()
 		}
+		this.closeIfAuthenticatedPeerClosed()
+		if (this.closed) {
+			return new Response('Relay session is closed', { status: 410 })
+		}
 
-		this.pruneClosedSockets()
 		const activeSockets = this.ctx.getWebSockets().filter((socket) => socket.readyState < 2)
 		if (activeSockets.length >= 2) {
 			return new Response('Relay session is full', { status: 503 })
 		}
 
+		const now = Date.now()
 		const webSocketPair = new WebSocketPair()
 		const [client, server] = Object.values(webSocketPair)
 		this.ctx.acceptWebSocket(server)
 		server.serializeAttachment({
 			role: 'pending',
-			connectedAt: Date.now(),
+			connectedAt: now,
 		} satisfies RelaySocketAttachment)
-		this.ctx.waitUntil(this.reconcileHandshakeAlarm().catch((error) => {
-			logEvent('failed to schedule relay handshake cleanup', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-		}))
+
+		if (this.handshakeDeadlineAt === 0) {
+			this.handshakeDeadlineAt = now + this.handshakeTimeoutMs
+		}
+		if (!this.handshakeAlarmScheduled && !this.wasPaired && !(this.initiator && this.acceptor)) {
+			this.scheduleHandshakeAlarm()
+		}
 
 		return new Response(null, {
 			status: 101,
@@ -257,26 +470,125 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		})
 	}
 
-	async webSocketMessage(socket: WebSocket, message: RelayMessage): Promise<void> {
-		if (this.initiator === socket) {
-			this.forwardMessage(
-				message,
-				this.acceptor,
-				this.pendingFromInitiator,
-				'initiator',
-			)
+	webSocketMessage(socket: WebSocket, message: RelayMessage): void {
+		// Synchronous zero-allocation hot path for active remote-control frames.
+		if (socket === this.initiator) {
+			const target = this.acceptor
+			if (target !== undefined) {
+				this.forwardToPeer(target, message, 'initiator')
+				return
+			}
+			if (this.partnerMissing) {
+				this.closeRelay(1000, 'peer closed')
+				return
+			}
+			this.enqueuePending(message, this.pendingFromInitiator, 'initiator')
 			return
 		}
-		if (this.acceptor === socket) {
-			this.forwardMessage(
-				message,
-				this.initiator,
-				this.pendingFromAcceptor,
-				'acceptor',
-			)
+		if (socket === this.acceptor) {
+			const target = this.initiator
+			if (target !== undefined) {
+				this.forwardToPeer(target, message, 'acceptor')
+				return
+			}
+			if (this.partnerMissing) {
+				this.closeRelay(1000, 'peer closed')
+				return
+			}
+			this.enqueuePending(message, this.pendingFromAcceptor, 'acceptor')
 			return
 		}
 
+		this.handleHandshakeMessage(socket, message)
+	}
+
+	async webSocketClose(
+		ws: WebSocket,
+		code: number,
+		_reason: string,
+		_wasClean: boolean,
+	): Promise<void> {
+		if (this.closed) {
+			return
+		}
+		const attachment = readRelayAttachment(ws)
+		const role = attachment?.role
+		if (ws === this.initiator || ws === this.acceptor
+			|| role === 'initiator' || role === 'acceptor') {
+			const paired = this.wasPaired || Boolean(attachment?.paired) || role === 'acceptor'
+			await this.closeRelay(safeCloseCode(code), 'peer closed', !paired)
+			return
+		}
+
+		this.closeIfAuthenticatedPeerClosed()
+		if (this.closed) {
+			await this.alarmChain
+			return
+		}
+		await this.reconcileHandshakeAlarm(ws, !attachment?.paired)
+	}
+
+	async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+		const attachment = readRelayAttachment(ws)
+		const role = attachment?.role
+		logEvent('relay websocket error', {
+			role: role ?? 'pending',
+			error: error instanceof Error ? error.message : String(error),
+		})
+		if (this.closed) {
+			return
+		}
+		if (ws === this.initiator || ws === this.acceptor
+			|| role === 'initiator' || role === 'acceptor') {
+			const paired = this.wasPaired || Boolean(attachment?.paired) || role === 'acceptor'
+			closeSocket(ws, 1011, 'relay socket error')
+			await this.closeRelay(1011, 'relay socket error', !paired)
+			return
+		}
+		closeSocket(ws, 1011, 'relay socket error')
+		this.closeIfAuthenticatedPeerClosed()
+		if (this.closed) {
+			await this.alarmChain
+			return
+		}
+		await this.reconcileHandshakeAlarm(ws, !attachment?.paired)
+	}
+
+	async alarm(): Promise<void> {
+		this.handshakeAlarmScheduled = false
+		this.alarmMayExistInStorage = false
+		this.handshakeDeadlineAt = 0
+		if (isOpen(this.initiator) && isOpen(this.acceptor)) {
+			return
+		}
+
+		if (this.wasPaired) {
+			await this.closeRelay(1000, 'peer closed')
+			return
+		}
+		await this.closeRelay(4008, 'relay handshake timeout')
+	}
+
+	private refreshKeyHash(): Uint8Array | null {
+		const relayKey = this.env.RELAY_KEY?.trim() ?? ''
+		if (!relayKey) {
+			this.expectedKeyRaw = ''
+			this.expectedKeyHash = null
+			return null
+		}
+		if (relayKey !== this.expectedKeyRaw || !this.expectedKeyHash) {
+			this.expectedKeyRaw = relayKey
+			this.expectedKeyHash = sha256Sync(relayKey)
+		}
+		return this.expectedKeyHash
+	}
+
+	private handleHandshakeMessage(socket: WebSocket, message: RelayMessage): void {
+		this.closeIfAuthenticatedPeerClosed()
+		if (this.closed) {
+			closeSocket(socket, 4002, 'relay session is closed')
+			return
+		}
 		if (!(message instanceof ArrayBuffer)) {
 			closeSocket(socket, 1003, 'binary relay handshake required')
 			return
@@ -301,132 +613,101 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			closeSocket(socket, 1003, 'unsupported relay handshake')
 			return
 		}
-		const requestRelay = msg.union.requestRelay
 
-		// Serialize the two role assignments so both clients cannot become the
-		// initiator while the async secret comparison is in progress.
-		const next = this.relayHandshakeQueue.then(() =>
-			this.handleRequestRelay(requestRelay, socket))
-		this.relayHandshakeQueue = next.catch(() => undefined)
-		try {
-			await next
-		} catch (error) {
-			logEvent('relay handshake failed unexpectedly', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-			this.closeRelay(1011, 'relay handshake failed')
-		}
+		this.handleRequestRelay(msg.union.requestRelay, socket)
 	}
 
-	async webSocketClose(
-		ws: WebSocket,
-		code: number,
-		_reason: string,
-		_wasClean: boolean,
-	): Promise<void> {
-		if (ws === this.initiator || ws === this.acceptor) {
-			this.closeRelay(safeCloseCode(code), 'peer closed')
-			return
-		}
-
-		await this.reconcileHandshakeAlarm()
-	}
-
-	async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-		logEvent('relay websocket error', {
-			role: readRelayAttachment(ws)?.role ?? 'pending',
-			error: error instanceof Error ? error.message : String(error),
-		})
-		if (ws === this.initiator || ws === this.acceptor) {
-			this.closeRelay(1011, 'relay socket error')
-			return
-		}
-		closeSocket(ws, 1011, 'relay socket error')
-		await this.reconcileHandshakeAlarm()
-	}
-
-	async alarm(): Promise<void> {
-		if (isOpen(this.initiator) && isOpen(this.acceptor)) {
-			await this.ctx.storage.deleteAlarm()
-			return
-		}
-
-		this.closeRelay(4008, 'relay handshake timeout')
-	}
-
-	private get maxQueueMessages(): number {
-		return readPositiveInteger(
-			this.env.MAX_RELAY_QUEUE_MESSAGES,
-			DEFAULT_RELAY_QUEUE_MESSAGES,
-			1,
-			1024,
-		)
-	}
-
-	private get maxQueueBytes(): number {
-		return readPositiveInteger(
-			this.env.MAX_RELAY_QUEUE_BYTES,
-			DEFAULT_RELAY_QUEUE_BYTES,
-			64 * 1024,
-			64 * 1024 * 1024,
-		)
-	}
-
-	private get maxBufferedBytes(): number {
-		return readPositiveInteger(
-			this.env.MAX_RELAY_BUFFERED_BYTES,
-			DEFAULT_RELAY_BUFFERED_BYTES,
-			64 * 1024,
-			64 * 1024 * 1024,
-		)
-	}
-
-	private get handshakeTimeoutMs(): number {
-		return readPositiveInteger(
-			this.env.RELAY_HANDSHAKE_TIMEOUT_MS,
-			DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS,
-			5_000,
-			5 * 60 * 1_000,
-		)
-	}
-
-	private async handleRequestRelay(
+	// Runs completely synchronously so pipelined RustDesk frames arriving right
+	// after RequestRelay on the same WebSocket can never overtake role assignment.
+	private handleRequestRelay(
 		req: rendezvous.RequestRelay,
 		socket: WebSocket,
-	): Promise<void> {
-		if (this.initiator === socket || this.acceptor === socket) {
+	): void {
+		if (this.initiator === socket || this.acceptor === socket || !isOpen(socket)) {
+			return
+		}
+		this.closeIfAuthenticatedPeerClosed()
+		if (this.closed) {
+			closeSocket(socket, 4002, 'relay session is closed')
 			return
 		}
 
-		const relayKey = this.env.RELAY_KEY?.trim()
-		if (!relayKey) {
+		const expectedKeyHash = this.refreshKeyHash()
+		if (!expectedKeyHash) {
 			logEvent('relay rejected because RELAY_KEY is not configured')
 			closeSocket(socket, 1011, 'relay is not configured')
 			return
 		}
-		if (!(await timingSafeSecretEqual(req.licenceKey, relayKey))) {
+		if (!timingSafeSecretEqualSync(req.licenceKey, expectedKeyHash)) {
 			logEvent('relay authentication failed')
 			closeSocket(socket, 4001, 'unauthorized')
 			return
 		}
 
-		this.pruneClosedSockets()
+		const uuid = req.uuid.trim()
+		if (!RELAY_UUID_PATTERN.test(uuid)) {
+			logEvent('invalid relay session uuid', {
+				relayId: this.ctx.id.toString(),
+			})
+			closeSocket(socket, 4002, 'invalid relay uuid')
+			return
+		}
+		if (this.sessionUuid && uuid !== this.sessionUuid) {
+			logEvent('relay session uuid mismatch', {
+				relayId: this.ctx.id.toString(),
+			})
+			closeSocket(socket, 4002, 'relay session mismatch')
+			return
+		}
+
 		let role: Exclude<RelayRole, 'pending'>
 		if (!this.initiator) {
 			role = 'initiator'
-			this.initiator = socket
 		} else if (!this.acceptor) {
 			role = 'acceptor'
-			this.acceptor = socket
 		} else {
 			closeSocket(socket, 4002, 'relay session is full')
 			return
 		}
 
-		socket.serializeAttachment({
-			role,
-			connectedAt: Date.now(),
-		} satisfies RelaySocketAttachment)
+		const existingAttachment = readRelayAttachment(socket)
+		const connectedAt = existingAttachment?.connectedAt ?? Date.now()
+		const completesPairing = role === 'initiator'
+			? Boolean(this.acceptor)
+			: Boolean(this.initiator)
+		const attachment: RelaySocketAttachment = completesPairing
+			? { role, connectedAt, uuid, paired: true }
+			: { role, connectedAt, uuid }
+		try {
+			socket.serializeAttachment(attachment)
+		} catch (error) {
+			logEvent('failed to persist relay attachment', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+			closeSocket(socket, 1011, 'relay state error')
+			return
+		}
+
+		if (role === 'initiator') {
+			this.initiator = socket
+		} else {
+			this.acceptor = socket
+		}
+		this.sessionUuid = uuid
+		if (completesPairing) {
+			this.wasPaired = true
+			const partner = role === 'initiator' ? this.acceptor : this.initiator
+			if (partner && isOpen(partner)) {
+				const partnerAttachment = readRelayAttachment(partner)
+				if (partnerAttachment && !partnerAttachment.paired) {
+					try {
+						partner.serializeAttachment({ ...partnerAttachment, paired: true })
+					} catch {
+						// Best-effort hint for post-hibernation alarm avoidance.
+					}
+				}
+			}
+		}
 		logEvent('relay socket assigned', {
 			role,
 			relayId: this.ctx.id.toString(),
@@ -438,36 +719,59 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			this.flushQueue(this.acceptor, this.pendingFromInitiator, 'initiator')
 		}
 
-		if (this.initiator && this.acceptor) {
-			await this.ctx.storage.deleteAlarm()
-		} else {
-			await this.ctx.storage.setAlarm(Date.now() + this.handshakeTimeoutMs)
-		}
-	}
-
-	private pruneClosedSockets(): void {
-		if (this.initiator && this.initiator.readyState >= 2) {
-			this.initiator = undefined
-		}
-		if (this.acceptor && this.acceptor.readyState >= 2) {
-			this.acceptor = undefined
-		}
-	}
-
-	private forwardMessage(
-		message: RelayMessage,
-		target: WebSocket | undefined,
-		queue: RelayMessage[],
-		direction: 'initiator' | 'acceptor',
-	): void {
-		if (target) {
-			if (isOpen(target) && this.trySend(target, message)) {
-				return
-			}
-			this.closeRelay(1013, 'relay backpressure')
+		if (this.closed) {
 			return
 		}
 
+		if (this.initiator && this.acceptor) {
+			this.clearHandshakeAlarm()
+		} else if (!this.handshakeAlarmScheduled) {
+			this.scheduleHandshakeAlarm()
+		}
+	}
+
+	private closeIfAuthenticatedPeerClosed(): void {
+		if (this.partnerMissing
+			|| (this.initiator && this.initiator.readyState >= 2)
+			|| (this.acceptor && this.acceptor.readyState >= 2)) {
+			this.closeRelay(1000, 'peer closed')
+		}
+	}
+
+	private forwardToPeer(
+		target: WebSocket,
+		message: RelayMessage,
+		direction: 'initiator' | 'acceptor',
+	): void {
+		if (target.readyState !== 1) {
+			this.closeRelay(1000, 'peer closed')
+			return
+		}
+		const bufferedAmount = (target as BufferedWebSocket).bufferedAmount ?? 0
+		if (bufferedAmount > this.maxBufferedBytes) {
+			logEvent('relay backpressure limit exceeded', {
+				direction,
+				bufferedAmount,
+				maxBufferedBytes: this.maxBufferedBytes,
+			})
+			this.closeRelay(1013, 'relay backpressure')
+			return
+		}
+		try {
+			target.send(message)
+		} catch (error) {
+			logEvent('relay send failed', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+			this.closeRelay(1011, 'relay send failed')
+		}
+	}
+
+	private enqueuePending(
+		message: RelayMessage,
+		queue: RelayMessage[],
+		direction: 'initiator' | 'acceptor',
+	): void {
 		const size = messageByteLength(message)
 		const currentBytes = direction === 'initiator'
 			? this.pendingFromInitiatorBytes
@@ -484,22 +788,6 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 			this.pendingFromInitiatorBytes += size
 		} else {
 			this.pendingFromAcceptorBytes += size
-		}
-	}
-
-	private trySend(target: WebSocket, message: RelayMessage): boolean {
-		const bufferedAmount = (target as BufferedWebSocket).bufferedAmount ?? 0
-		if (!isOpen(target) || bufferedAmount > this.maxBufferedBytes) {
-			return false
-		}
-		try {
-			target.send(message)
-			return true
-		} catch (error) {
-			logEvent('relay send failed', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-			return false
 		}
 	}
 
@@ -520,56 +808,139 @@ export class Hbbr extends DurableObject<WorkerEnv> {
 		}
 
 		for (const message of pending) {
-			if (!this.trySend(target, message)) {
-				this.closeRelay(1013, 'relay delivery failed')
+			this.forwardToPeer(target, message, direction)
+			if (this.closed) {
 				return
 			}
 		}
 	}
 
-	private closeRelay(code: number, reason: string): void {
+	private closeRelay(
+		code: number,
+		reason: string,
+		forceClearAlarm = false,
+	): Promise<void> {
+		if (this.closed) {
+			return this.clearHandshakeAlarm(forceClearAlarm)
+		}
 		// A relay may still have a third state in flight: one endpoint can have
 		// authenticated while the other is pending. Close every socket so a
 		// half-open connection cannot be reused by a later session.
 		const sockets = this.ctx.getWebSockets()
+		this.closed = true
 		this.initiator = undefined
 		this.acceptor = undefined
 		this.pendingFromInitiator = []
 		this.pendingFromAcceptor = []
 		this.pendingFromInitiatorBytes = 0
 		this.pendingFromAcceptorBytes = 0
+		this.handshakeDeadlineAt = 0
 
 		for (const socket of sockets) {
 			closeSocket(socket, code, reason)
 		}
 
-		this.ctx.waitUntil(this.ctx.storage.deleteAlarm().catch((error) => {
-			logEvent('failed to clear relay alarm', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-		}))
+		return this.clearHandshakeAlarm(forceClearAlarm)
 	}
 
-	private async reconcileHandshakeAlarm(): Promise<void> {
-		if (this.initiator && this.acceptor) {
-			await this.ctx.storage.deleteAlarm()
+	private enqueueAlarmOp(op: () => Promise<void>): Promise<void> {
+		const run = this.alarmChain.then(op, op)
+		this.alarmChain = run.catch(() => undefined)
+		this.ctx.waitUntil(run)
+		return run
+	}
+
+	private scheduleHandshakeAlarm(): Promise<void> {
+		this.handshakeAlarmScheduled = true
+		const seq = ++this.alarmOpSeq
+		const deadline = Math.max(
+			Date.now(),
+			this.handshakeDeadlineAt || (Date.now() + this.handshakeTimeoutMs),
+		)
+		return this.enqueueAlarmOp(async () => {
+			if (this.alarmOpSeq !== seq || !this.handshakeAlarmScheduled) {
+				return
+			}
+			this.alarmMayExistInStorage = true
+			try {
+				await this.ctx.storage.setAlarm(deadline, UNGATED_ALARM_OPTIONS)
+			} catch (error) {
+				if (this.alarmOpSeq === seq) {
+					this.handshakeAlarmScheduled = false
+				}
+				logEvent('failed to schedule relay handshake cleanup', {
+					error: error instanceof Error ? error.message : String(error),
+				})
+			}
+		})
+	}
+
+	private clearHandshakeAlarm(forceStorageDelete = false): Promise<void> {
+		if (forceStorageDelete) {
+			this.alarmMayExistInStorage = true
+		}
+		if (!this.handshakeAlarmScheduled && !this.alarmMayExistInStorage) {
+			return this.alarmChain
+		}
+		this.handshakeAlarmScheduled = false
+		const seq = ++this.alarmOpSeq
+		return this.enqueueAlarmOp(async () => {
+			if (this.alarmOpSeq !== seq || !this.alarmMayExistInStorage) {
+				return
+			}
+			try {
+				await this.ctx.storage.deleteAlarm(UNGATED_ALARM_OPTIONS)
+				if (this.alarmOpSeq === seq) {
+					this.alarmMayExistInStorage = false
+				}
+			} catch (error) {
+				logEvent('failed to clear relay alarm', {
+					error: error instanceof Error ? error.message : String(error),
+				})
+			}
+		})
+	}
+
+	private async reconcileHandshakeAlarm(
+		closingSocket?: WebSocket,
+		forceClearIfEmpty = false,
+	): Promise<void> {
+		if (this.closed || this.wasPaired || (this.initiator && this.acceptor)) {
+			await this.clearHandshakeAlarm()
 			return
 		}
 
-		if (this.ctx.getWebSockets().some((socket) => socket.readyState < 2)) {
-			await this.ctx.storage.setAlarm(Date.now() + this.handshakeTimeoutMs)
+		if (this.ctx.getWebSockets().some((socket) => socket !== closingSocket && socket.readyState < 2)) {
+			if (!this.handshakeAlarmScheduled) {
+				await this.scheduleHandshakeAlarm()
+			}
 		} else {
-			await this.ctx.storage.deleteAlarm()
+			this.handshakeDeadlineAt = 0
+			await this.clearHandshakeAlarm(forceClearIfEmpty)
 		}
 	}
 }
 
 export class Hbbs extends DurableObject<WorkerEnv> {
 	private sessions = new Map<string, HbbsSession>()
+	private pendingSockets = new Map<WebSocket, number>()
+	private pendingOffers = new Map<string, { socket: WebSocket; offer: RelayOffer }>()
+	private identitySigner = new PeerIdentitySigner()
+	private expectedKeyRaw = ''
+	private expectedKeyHash: Uint8Array | null = null
 	private origin = ''
+	private cachedRelayUrlConfigured: string | undefined = undefined
+	private cachedRelayUrlOrigin = ''
+	private cachedRelayUrl: string | null = null
 	// Kept in memory only; after hibernation it is re-derived from the stored
 	// alarm so frequent wake-ups cannot keep postponing the heartbeat.
 	private nextHeartbeatAt = 0
+	// undefined = unknown (sync on first reconcile), null = cleared, number = scheduled timestamp.
+	private scheduledAlarmAt: number | null | undefined = undefined
+	private alarmReconciling = false
+	private alarmReconcilePromise: Promise<void> | undefined
+	private alarmReconcileDirty = false
+	private alarmForceResync = false
 
 	constructor(ctx: DurableObjectState, env: WorkerEnv) {
 		super(ctx, env)
@@ -584,17 +955,28 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			})
 		}
 
+		this.refreshKeyHash()
+		const now = Date.now()
+
 		for (const webSocket of ctx.getWebSockets()) {
+			if (webSocket.readyState >= 2) {
+				continue
+			}
 			const meta = readHbbsAttachment(webSocket)
 			if (!meta) {
 				// Older deployments did not attach metadata until registration.
 				webSocket.serializeAttachment({
 					kind: 'pending',
-					connectedAt: Date.now(),
+					connectedAt: now,
 				} satisfies PendingSocketAttachment)
+				this.pendingSockets.set(webSocket, now)
 				continue
 			}
-			if (meta.kind !== 'session') {
+			if (meta.offer && meta.offer.expiresAt > now) {
+				this.pendingOffers.set(meta.offer.nonce, { socket: webSocket, offer: meta.offer })
+			}
+			if (meta.kind === 'pending') {
+				this.pendingSockets.set(webSocket, meta.connectedAt)
 				continue
 			}
 
@@ -608,11 +990,20 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			}
 			const existing = this.sessions.get(meta.id)
 			if (!existing || existing.registeredAt <= meta.registeredAt) {
+				if (existing) {
+					this.deleteOffersForSocket(existing.socket)
+					closeSocket(existing.socket, 4009, 'duplicate session')
+				}
 				this.sessions.set(meta.id, {
-					...meta,
+					ip: meta.ip,
+					id: meta.id,
+					uuid: meta.uuid,
+					pk: meta.pk,
+					registeredAt: meta.registeredAt,
 					socket: webSocket,
 				})
 			} else {
+				this.deleteOffersForSocket(webSocket)
 				closeSocket(webSocket, 4009, 'duplicate session')
 			}
 		}
@@ -626,30 +1017,34 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			return new Response('Too many pending connections', { status: 503 })
 		}
 
-		const requestOrigin = new URL(req.url).origin
-		if (this.origin !== requestOrigin) {
-			this.origin = requestOrigin
-			if (!this.env.HBBS_RELAY_URL?.trim()) {
-				this.ctx.waitUntil(this.ctx.storage.put(ORIGIN_STORAGE_KEY, this.origin).catch((error) => {
-					logEvent('failed to persist rendezvous origin', {
-						error: error instanceof Error ? error.message : String(error),
-					})
-				}))
+		if (!this.env.HBBS_RELAY_URL?.trim()) {
+			const requestOrigin = new URL(req.url).origin
+			if (this.origin !== requestOrigin) {
+				this.origin = requestOrigin
+				this.ctx.waitUntil(
+					this.ctx.storage.put(ORIGIN_STORAGE_KEY, this.origin, UNGATED_PUT_OPTIONS).catch((error) => {
+						logEvent('failed to persist rendezvous origin', {
+							error: error instanceof Error ? error.message : String(error),
+						})
+					}),
+				)
 			}
 		}
 
+		const now = Date.now()
 		const webSocketPair = new WebSocketPair()
 		const [client, server] = Object.values(webSocketPair)
 		this.ctx.acceptWebSocket(server)
 		server.serializeAttachment({
 			kind: 'pending',
-			connectedAt: Date.now(),
+			connectedAt: now,
 		} satisfies PendingSocketAttachment)
-		this.ctx.waitUntil(this.reconcileAlarm().catch((error) => {
-			logEvent('failed to schedule rendezvous alarm', {
-				error: error instanceof Error ? error.message : String(error),
-			})
-		}))
+		this.pendingSockets.set(server, now)
+		if (this.alarmReconciling
+			|| typeof this.scheduledAlarmAt !== 'number'
+			|| this.scheduledAlarmAt > now + PENDING_CONNECTION_TIMEOUT_MS) {
+			this.ctx.waitUntil(this.reconcileAlarmSafely('schedule'))
+		}
 
 		return new Response(null, {
 			status: 101,
@@ -657,14 +1052,16 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		})
 	}
 
-	async webSocketMessage(ws: WebSocket, message: RelayMessage): Promise<void> {
+	webSocketMessage(ws: WebSocket, message: RelayMessage): void | Promise<void> {
 		if (!(message instanceof ArrayBuffer)) {
+			this.removeSocketState(ws)
 			closeSocket(ws, 1003, 'binary rendezvous messages required')
-			return
+			return this.reconcileAlarmSafely('reconcile')
 		}
 		if (message.byteLength > MAX_RENDEZVOUS_MESSAGE_BYTES) {
+			this.removeSocketState(ws)
 			closeSocket(ws, 1009, 'rendezvous message is too large')
-			return
+			return this.reconcileAlarmSafely('reconcile')
 		}
 		// Empty frames are heartbeats (or the client's echo of ours).
 		if (message.byteLength === 0) {
@@ -678,29 +1075,28 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			logEvent('invalid rendezvous message', {
 				error: error instanceof Error ? error.message : String(error),
 			})
+			this.removeSocketState(ws)
 			closeSocket(ws, 1003, 'invalid rendezvous message')
-			return
+			return this.reconcileAlarmSafely('reconcile')
 		}
 
 		switch (msg.union?.oneofKind) {
 			case 'registerPk':
-				if (this.handleRegisterPk(msg.union.registerPk, ws)) {
-					// The socket is now a session and needs heartbeats.
-					await this.reconcileAlarm()
-				}
-				break
+				this.handleRegisterPk(msg.union.registerPk, ws)
+				// Reconcile both successful registrations (need heartbeats) and
+				// rejected registrations (clear any pending-only alarm).
+				return this.reconcileAlarmSafely('reconcile')
 			case 'registerPeer':
 				this.handleRegisterPeer(msg.union.registerPeer, ws)
-				break
+				return
 			case 'onlineRequest':
 				this.handleOnlineRequest(msg.union.onlineRequest, ws)
-				break
+				return
 			case 'punchHoleRequest':
-				await this.handlePunchHoleRequest(msg.union.punchHoleRequest, ws)
-				break
+				return this.handlePunchHoleRequest(msg.union.punchHoleRequest, ws)
 			case 'relayResponse':
 				this.handleRelayResponse(msg.union.relayResponse)
-				break
+				return
 			default:
 				// Clients also send messages this worker does not implement
 				// (HealthCheck, TestNatRequest, SoftwareUpdate, ...). Closing the
@@ -718,36 +1114,40 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		_reason: string,
 		_wasClean: boolean,
 	): Promise<void> {
-		const meta = readHbbsAttachment(ws)
-		if (meta?.kind === 'session') {
-			const current = this.sessions.get(meta.id)
-			if (current?.socket === ws) {
-				this.sessions.delete(meta.id)
-				logEvent('rendezvous client closed', { id: meta.id })
-			}
-		}
-
-		await this.reconcileAlarm()
+		this.removeSocketState(ws, true)
+		await this.reconcileAlarmSafely('reconcile')
 	}
 
 	async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
 		logEvent('rendezvous websocket error', {
 			error: error instanceof Error ? error.message : String(error),
 		})
+		this.removeSocketState(ws, true)
 		closeSocket(ws, 1011, 'rendezvous socket error')
-		await this.reconcileAlarm()
+		await this.reconcileAlarmSafely('reconcile')
 	}
 
 	async alarm(): Promise<void> {
+		// The runtime consumed the alarm; force reconcileAlarm() to persist the next one.
+		this.scheduledAlarmAt = undefined
+		this.alarmForceResync = true
 		const now = Date.now()
-		for (const socket of this.ctx.getWebSockets()) {
-			const meta = readHbbsAttachment(socket)
-			if (meta?.kind !== 'pending') {
+		for (const [socket, connectedAt] of this.pendingSockets) {
+			if (socket.readyState >= 2) {
+				this.pendingSockets.delete(socket)
+				this.deleteOffersForSocket(socket)
 				continue
 			}
-
-			if (meta.connectedAt + PENDING_CONNECTION_TIMEOUT_MS <= now) {
+			if (connectedAt + PENDING_CONNECTION_TIMEOUT_MS <= now) {
+				this.pendingSockets.delete(socket)
+				this.deleteOffersForSocket(socket)
 				closeSocket(socket, 4004, 'registration timeout')
+			}
+		}
+
+		for (const [nonce, entry] of this.pendingOffers) {
+			if (entry.offer.expiresAt <= now || !isOpen(entry.socket)) {
+				this.pendingOffers.delete(nonce)
 			}
 		}
 
@@ -761,7 +1161,13 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	sendRendezvous(data: RendezvousPayload, socket: WebSocket | undefined): boolean {
-		if (!socket || !isOpen(socket)) {
+		if (!socket) {
+			return false
+		}
+		if (socket.readyState !== 1) {
+			if (socket.readyState >= 2) {
+				this.removeSocketState(socket)
+			}
 			return false
 		}
 
@@ -784,6 +1190,7 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			logEvent('rendezvous send failed', {
 				error: error instanceof Error ? error.message : String(error),
 			})
+			this.removeSocketState(socket)
 			closeSocket(socket, 1011, 'rendezvous send failed')
 			return false
 		}
@@ -795,45 +1202,70 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	handleRelayResponse(res: rendezvous.RelayResponse): void {
 		// The controlled client replies over a fresh WebSocket. Match its opaque
 		// address to one live request, including after the DO has hibernated.
-		if (res.socketAddr.byteLength !== 18 || res.union.oneofKind !== 'id'
-			|| !/^[a-zA-Z0-9_-]{1,128}$/.test(res.uuid)) {
+		const refuseReason = res.refuseReason.trim().slice(0, 256)
+		if (res.socketAddr.byteLength !== 18 || res.union.oneofKind !== 'id') {
+			return
+		}
+		if (!refuseReason && !RELAY_UUID_PATTERN.test(res.uuid)) {
 			return
 		}
 		const nonce = bytesToBase64(res.socketAddr)
-		for (const controller of this.ctx.getWebSockets()) {
-			const state = controller.deserializeAttachment() as HbbsSocketAttachment | null
-			const offer = state?.offer
-			if (!state || !offer || offer.nonce !== nonce || offer.targetId !== res.union.id
-				|| offer.expiresAt <= Date.now() || !isOpen(controller)) {
-				continue
-			}
+		const entry = this.pendingOffers.get(nonce)
+		if (!entry) {
+			return
+		}
 
-			// Consume exactly once. Never send a client to a peer-supplied host.
-			delete state.offer
-			controller.serializeAttachment(state)
-			if (res.relayServer !== offer.relayServer) {
-				logEvent('relay override conflicts with allocated session')
-				this.sendPunchFailure(
-					controller,
-					'Clear the Relay Server override on the remote device',
-					rendezvous.PunchHoleResponse_Failure.OFFLINE,
-				)
-				return
-			}
+		const { socket: controller, offer } = entry
+		if (offer.expiresAt <= Date.now() || !isOpen(controller)) {
+			this.pendingOffers.delete(nonce)
+			return
+		}
+		if (offer.targetId !== res.union.id) {
+			return
+		}
+
+		// Consume exactly once. Never send a client to a peer-supplied host.
+		this.pendingOffers.delete(nonce)
+		const state = readHbbsAttachment(controller)
+		if (state?.offer) {
+			controller.serializeAttachment(stripOffer(state))
+		}
+
+		if (refuseReason) {
 			this.sendRendezvous({
 				relayResponse: rendezvous.RelayResponse.create({
 					socketAddr: res.socketAddr,
-					uuid: res.uuid,
-					relayServer: offer.relayServer,
+					refuseReason,
 					version: res.version.slice(0, 32),
-					union: offer.signedPk
-						? { oneofKind: 'pk', pk: offer.signedPk }
-						: { oneofKind: undefined },
+					feedback: res.feedback,
 				}),
 			}, controller)
-			logEvent('relay offer confirmed')
+			logEvent('relay offer refused')
 			return
 		}
+
+		if (res.relayServer !== offer.relayServer) {
+			logEvent('relay override conflicts with allocated session')
+			this.sendPunchFailure(
+				controller,
+				'Clear the Relay Server override on the remote device',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+		this.sendRendezvous({
+			relayResponse: rendezvous.RelayResponse.create({
+				socketAddr: res.socketAddr,
+				uuid: res.uuid,
+				relayServer: offer.relayServer,
+				version: res.version.slice(0, 32),
+				feedback: res.feedback,
+				union: offer.signedPk
+					? { oneofKind: 'pk', pk: offer.signedPk }
+					: { oneofKind: undefined },
+			}),
+		}, controller)
+		logEvent('relay offer confirmed')
 	}
 
 	handleRegisterPeer(req: rendezvous.RegisterPeer, socket: WebSocket): void {
@@ -845,11 +1277,21 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		}, socket)
 	}
 
-	async handlePunchHoleRequest(req: rendezvous.PunchHoleRequest, socket: WebSocket): Promise<void> {
+	handlePunchHoleRequest(req: rendezvous.PunchHoleRequest, socket: WebSocket): void | Promise<void> {
 		const requester = this.getSessionForSocket(socket)
 
 		const relayKey = this.env.RELAY_KEY?.trim()
-		if (!relayKey || !(await timingSafeSecretEqual(req.licenceKey, relayKey))) {
+		const expectedKeyHash = this.refreshKeyHash()
+		if (!relayKey || !expectedKeyHash) {
+			logEvent('rendezvous rejected because RELAY_KEY is not configured')
+			this.sendPunchFailure(
+				socket,
+				'license mismatch',
+				rendezvous.PunchHoleResponse_Failure.LICENSE_MISMATCH,
+			)
+			return
+		}
+		if (!timingSafeSecretEqualSync(req.licenceKey, expectedKeyHash)) {
 			logEvent('rendezvous authentication failed')
 			this.sendPunchFailure(
 				socket,
@@ -867,11 +1309,14 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 
 		const onlineSession = this.sessions.get(targetId)
 		if (!onlineSession || !isOpen(onlineSession.socket)) {
+			if (onlineSession && !isOpen(onlineSession.socket)) {
+				this.evictClosedSession(targetId, onlineSession)
+			}
 			this.sendPunchFailure(socket, 'target not online', rendezvous.PunchHoleResponse_Failure.OFFLINE)
 			return
 		}
 
-		const relayUrl = normalizeRelayBaseUrl(this.env.HBBS_RELAY_URL, this.origin)
+		const relayUrl = this.getRelayBaseUrl()
 		if (!relayUrl) {
 			this.sendPunchFailure(socket, 'relay unavailable', rendezvous.PunchHoleResponse_Failure.OFFLINE)
 			return
@@ -880,49 +1325,89 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		// RustDesk 1.5.5 ignores an unsolicited RequestRelay for an unknown
 		// session URL. Send a forced PunchHole so the target chooses the UUID
 		// and returns the relay it will actually join.
-		let signedPk: Uint8Array | undefined
-		if (this.env.KEY_PRIV !== undefined) {
-			if (!onlineSession.pk) {
-				// Ask the registered socket for its key. RustDesk retries the
-				// punch automatically, so let that retry use the fresh record.
-				const now = Date.now()
-				if (!onlineSession.keyRefreshAt || now - onlineSession.keyRefreshAt > RELAY_OFFER_TTL_MS) {
-					onlineSession.keyRefreshAt = now
-					logEvent('requesting fresh peer registration')
-					this.sendRendezvous({
-						registerPeerResponse: rendezvous.RegisterPeerResponse.create({ requestPk: true }),
-					}, onlineSession.socket)
-					return
-				}
-				this.sendPunchFailure(socket, 'Remote device has not supplied a valid public key',
-					rendezvous.PunchHoleResponse_Failure.OFFLINE)
-				return
-			}
-			try {
-				signedPk = await signPeerIdentity(targetId, onlineSession.pk, this.env.KEY_PRIV, relayKey)
-			} catch {
-				logEvent('peer identity signing failed')
-				this.sendPunchFailure(
-					socket,
-					'Unable to verify server signing key',
-					rendezvous.PunchHoleResponse_Failure.OFFLINE,
-				)
-				return
-			}
+		const keyPriv = this.env.KEY_PRIV?.trim()
+		if (!keyPriv) {
+			this.finishPunchHoleOffer(socket, targetId, onlineSession, relayUrl, undefined)
+			return
 		}
+
+		if (!onlineSession.pk) {
+			// Ask the registered socket for its key. RustDesk retries the
+			// punch automatically, so let that retry use the fresh record.
+			const now = Date.now()
+			if (!onlineSession.keyRefreshAt || now - onlineSession.keyRefreshAt > RELAY_OFFER_TTL_MS) {
+				onlineSession.keyRefreshAt = now
+				logEvent('requesting fresh peer registration')
+				const requested = this.sendRendezvous({
+					registerPeerResponse: rendezvous.RegisterPeerResponse.create({ requestPk: true }),
+				}, onlineSession.socket)
+				if (!requested) {
+					this.sendPunchFailure(socket, 'target connection closed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
+				}
+				return
+			}
+			this.sendPunchFailure(socket, 'Remote device has not supplied a valid public key',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE)
+			return
+		}
+
+		const cachedSignedPk = this.identitySigner.getCached(targetId, onlineSession.pk, keyPriv, relayKey)
+		if (cachedSignedPk !== undefined) {
+			this.finishPunchHoleOffer(socket, targetId, onlineSession, relayUrl, cachedSignedPk)
+			return
+		}
+
+		return this.signAndFinishPunchHoleOffer(socket, targetId, onlineSession, relayUrl, keyPriv, relayKey)
+	}
+
+	private async signAndFinishPunchHoleOffer(
+		socket: WebSocket,
+		targetId: string,
+		onlineSession: HbbsSession,
+		relayUrl: string,
+		keyPriv: string,
+		relayKey: string,
+	): Promise<void> {
+		let signedPk: Uint8Array
+		try {
+			signedPk = await this.identitySigner.sign(targetId, onlineSession.pk, keyPriv, relayKey)
+		} catch {
+			logEvent('peer identity signing failed')
+			this.sendPunchFailure(
+				socket,
+				'Unable to verify server signing key',
+				rendezvous.PunchHoleResponse_Failure.OFFLINE,
+			)
+			return
+		}
+		this.finishPunchHoleOffer(socket, targetId, onlineSession, relayUrl, signedPk)
+	}
+
+	private finishPunchHoleOffer(
+		socket: WebSocket,
+		targetId: string,
+		onlineSession: HbbsSession,
+		relayUrl: string,
+		signedPk: Uint8Array | undefined,
+	): void {
 		const state = readHbbsAttachment(socket)
 		if (!state || !isOpen(socket)) {
 			return
 		}
-		if (this.sessions.get(targetId) !== onlineSession) {
+		if (this.sessions.get(targetId) !== onlineSession || !isOpen(onlineSession.socket)) {
+			if (this.sessions.get(targetId) === onlineSession && !isOpen(onlineSession.socket)) {
+				this.evictClosedSession(targetId, onlineSession)
+			}
 			this.sendPunchFailure(socket, 'target connection changed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
 			return
 		}
 
 		// The address is echoed verbatim. Use RustDesk's 18-byte IPv6 form
-		// with a documentation prefix and 112 random bits, never a real IP.
+		// with a documentation prefix, 111 random bits, and a guaranteed
+		// non-zero port (>= 1024), never a real IP.
 		const socketAddr = crypto.getRandomValues(new Uint8Array(18))
 		socketAddr.set([0x20, 0x01, 0x0d, 0xb8])
+		socketAddr[16] |= 0x04
 		const hbbrObjId = this.env.HBBR.newUniqueId()
 		const relayServer = `${relayUrl}/ws/relay/${hbbrObjId.toString()}`
 		const offer: RelayOffer = {
@@ -932,35 +1417,68 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			expiresAt: Date.now() + RELAY_OFFER_TTL_MS,
 			signedPk,
 		}
+		const baseState = stripOffer(state)
+		try {
+			socket.serializeAttachment({ ...baseState, offer })
+		} catch (error) {
+			logEvent('failed to persist relay offer', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+			this.sendPunchFailure(socket, 'relay unavailable', rendezvous.PunchHoleResponse_Failure.OFFLINE)
+			return
+		}
 		// A retry on the same controller socket supersedes its old offer.
-		socket.serializeAttachment({ ...state, offer })
+		if (state.offer) {
+			this.pendingOffers.delete(state.offer.nonce)
+		}
+		this.pendingOffers.set(offer.nonce, { socket, offer })
 		const sent = this.sendRendezvous({
 			punchHole: rendezvous.PunchHole.create({ socketAddr, relayServer, forceRelay: true }),
 		}, onlineSession.socket)
 		if (!sent) {
-			socket.serializeAttachment(state)
+			this.pendingOffers.delete(offer.nonce)
+			socket.serializeAttachment(baseState)
 			this.sendPunchFailure(socket, 'target connection closed', rendezvous.PunchHoleResponse_Failure.OFFLINE)
 			return
 		}
 		logEvent('forced relay offered')
-		const hbbr = this.env.HBBR.get(hbbrObjId, { locationHint: readLocationHint(this.env.DO_LOCATION_HINT) })
-		this.ctx.waitUntil(hbbr.warmup().catch(() => logEvent('relay warmup failed')))
+
+		// Only pre-warm HBBR from HBBS when RELAY_LOCATION_HINT is explicitly
+		// pinned. Otherwise, let the controlled peer instantiate HBBR directly
+		// at its nearest DO-capable edge PoP when it dials /ws/relay/:session.
+		const relayHint = readOptionalLocationHint(this.env.RELAY_LOCATION_HINT)
+		if (relayHint) {
+			const hbbr = this.env.HBBR.get(hbbrObjId, { locationHint: relayHint })
+			this.ctx.waitUntil(hbbr.warmup().catch(() => logEvent('relay warmup failed')))
+		}
 	}
 
 	/** Returns true when the socket ended up registered. */
 	handleRegisterPk(req: rendezvous.RegisterPk, socket: WebSocket): boolean {
 		const peerId = req.id.trim()
-		const peerUuid = new TextDecoder().decode(req.uuid)
-		const peerPk = registrationKey(req.pk)
 		if (!isValidPeerId(peerId)) {
 			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.INVALID_ID_FORMAT)
+			this.removeSocketState(socket)
 			closeSocket(socket, 4004, 'invalid peer id')
 			return false
 		}
+		if (req.uuid.byteLength > MAX_PEER_UUID_BYTES) {
+			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.INVALID_ID_FORMAT)
+			this.removeSocketState(socket)
+			closeSocket(socket, 4004, 'invalid peer uuid')
+			return false
+		}
+		const peerUuid = decodePeerUuid(req.uuid)
+		const peerPk = registrationKey(req.pk)
 
-		const currentForId = this.sessions.get(peerId)
-		if (currentForId && !identityMatches(currentForId, peerUuid)) {
+		let currentForId = this.sessions.get(peerId)
+		if (currentForId && !isOpen(currentForId.socket)) {
+			this.evictClosedSession(peerId, currentForId)
+			currentForId = undefined
+		}
+		if (currentForId && !identityMatches(currentForId, peerUuid, req.uuid)) {
 			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.UUID_MISMATCH)
+			this.removeSocketState(socket)
 			closeSocket(socket, 4004, 'peer identity mismatch')
 			return false
 		}
@@ -972,23 +1490,20 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			10_000,
 		)
 		if (!currentForId && this.sessions.size >= maxSessions) {
-			logEvent('registration rejected because session table is full', { maxSessions })
-			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.SERVER_ERROR)
-			closeSocket(socket, 4003, 'server full')
-			return false
-		}
-
-		if (currentForId && currentForId.socket !== socket) {
-			closeSocket(currentForId.socket, 4009, 'replaced by reconnect')
-		}
-
-		// Remove any previous ID owned by this same WebSocket (ID changes).
-		for (const [id, session] of this.sessions) {
-			if (session.socket === socket && id !== peerId) {
-				this.sessions.delete(id)
+			this.pruneClosedSessions()
+			if (this.sessions.size >= maxSessions) {
+				logEvent('registration rejected because session table is full', { maxSessions })
+				this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.SERVER_ERROR)
+				this.removeSocketState(socket)
+				closeSocket(socket, 4003, 'server full')
+				return false
 			}
 		}
 
+		// Read previous attachment and persist the new session attachment BEFORE
+		// mutating in-memory maps or replacing an existing socket so a storage/
+		// attachment error can never leave a zombie socket behind.
+		const previousMeta = readHbbsAttachment(socket)
 		const registeredAt = Date.now()
 		const attachment: SessionSocketAttachment = {
 			kind: 'session',
@@ -998,7 +1513,35 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 			pk: peerPk,
 			registeredAt,
 		}
-		socket.serializeAttachment(attachment)
+		try {
+			socket.serializeAttachment(attachment)
+		} catch (error) {
+			logEvent('failed to persist registration attachment', {
+				error: error instanceof Error ? error.message : String(error),
+			})
+			this.sendRegisterResponse(socket, rendezvous.RegisterPkResponse_Result.SERVER_ERROR)
+			this.removeSocketState(socket)
+			closeSocket(socket, 1011, 'registration failed')
+			return false
+		}
+
+		if (currentForId && currentForId.socket !== socket) {
+			this.deleteOffersForSocket(currentForId.socket)
+			closeSocket(currentForId.socket, 4009, 'replaced by reconnect')
+		}
+
+		// Remove any previous ID or pending state owned by this same WebSocket.
+		if (previousMeta?.kind === 'session' && previousMeta.id !== peerId) {
+			const previousSession = this.sessions.get(previousMeta.id)
+			if (previousSession?.socket === socket) {
+				this.sessions.delete(previousMeta.id)
+			}
+		}
+		if (previousMeta?.offer) {
+			this.pendingOffers.delete(previousMeta.offer.nonce)
+		}
+		this.pendingSockets.delete(socket)
+
 		this.sessions.set(peerId, {
 			...attachment,
 			socket,
@@ -1016,17 +1559,40 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	handleOnlineRequest(req: rendezvous.OnlineRequest, socket: WebSocket): void {
-		const peers = req.peers.slice(0, MAX_ONLINE_QUERY_PEERS)
+		const peers = req.peers.length > MAX_ONLINE_QUERY_PEERS
+			? req.peers.slice(0, MAX_ONLINE_QUERY_PEERS)
+			: req.peers
 		const states = packOnlineStates(
 			peers,
 			(peerId) => {
 				const session = this.sessions.get(peerId)
-				return Boolean(session && isOpen(session.socket))
+				if (!session) {
+					return false
+				}
+				if (!isOpen(session.socket)) {
+					this.evictClosedSession(peerId, session)
+					return false
+				}
+				return true
 			},
 		)
 		this.sendRendezvous({
 			onlineResponse: rendezvous.OnlineResponse.create({ states }),
 		}, socket)
+	}
+
+	private refreshKeyHash(): Uint8Array | null {
+		const relayKey = this.env.RELAY_KEY?.trim() ?? ''
+		if (!relayKey) {
+			this.expectedKeyRaw = ''
+			this.expectedKeyHash = null
+			return null
+		}
+		if (relayKey !== this.expectedKeyRaw || !this.expectedKeyHash) {
+			this.expectedKeyRaw = relayKey
+			this.expectedKeyHash = sha256Sync(relayKey)
+		}
+		return this.expectedKeyHash
 	}
 
 	private sendRegisterResponse(
@@ -1066,14 +1632,69 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		return session?.socket === socket ? session : undefined
 	}
 
-	private countPendingSockets(): number {
-		let count = 0
-		for (const socket of this.ctx.getWebSockets()) {
-			if (socket.readyState < 2 && readHbbsAttachment(socket)?.kind === 'pending') {
-				count++
+	private removeSocketState(ws: WebSocket, logSessionClose = false): void {
+		this.pendingSockets.delete(ws)
+		const meta = readHbbsAttachment(ws)
+		if (meta?.offer) {
+			const entry = this.pendingOffers.get(meta.offer.nonce)
+			if (entry?.socket === ws) {
+				this.pendingOffers.delete(meta.offer.nonce)
 			}
 		}
-		return count
+		if (meta?.kind === 'session') {
+			const current = this.sessions.get(meta.id)
+			if (current?.socket === ws) {
+				this.sessions.delete(meta.id)
+				if (logSessionClose) {
+					logEvent('rendezvous client closed', { id: meta.id })
+				}
+			}
+		}
+	}
+
+	private deleteOffersForSocket(ws: WebSocket): void {
+		const meta = readHbbsAttachment(ws)
+		if (meta?.offer) {
+			const entry = this.pendingOffers.get(meta.offer.nonce)
+			if (entry?.socket === ws) {
+				this.pendingOffers.delete(meta.offer.nonce)
+			}
+		}
+	}
+
+	private evictClosedSession(id: string, session: HbbsSession): void {
+		this.sessions.delete(id)
+		this.deleteOffersForSocket(session.socket)
+	}
+
+	private getRelayBaseUrl(): string | null {
+		const configured = this.env.HBBS_RELAY_URL
+		if (configured !== this.cachedRelayUrlConfigured || this.origin !== this.cachedRelayUrlOrigin) {
+			this.cachedRelayUrlConfigured = configured
+			this.cachedRelayUrlOrigin = this.origin
+			this.cachedRelayUrl = normalizeRelayBaseUrl(configured, this.origin)
+		}
+		return this.cachedRelayUrl
+	}
+
+	private pruneClosedSessions(): void {
+		for (const [id, session] of this.sessions) {
+			if (!isOpen(session.socket)) {
+				this.evictClosedSession(id, session)
+			}
+		}
+	}
+
+	private countPendingSockets(): number {
+		if (this.pendingSockets.size >= this.maxPendingConnections) {
+			for (const socket of this.pendingSockets.keys()) {
+				if (socket.readyState >= 2) {
+					this.pendingSockets.delete(socket)
+					this.deleteOffersForSocket(socket)
+				}
+			}
+		}
+		return this.pendingSockets.size
 	}
 
 	private get maxPendingConnections(): number {
@@ -1086,13 +1707,15 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 	}
 
 	private sendHeartbeats(): void {
-		for (const session of this.sessions.values()) {
+		for (const [id, session] of this.sessions) {
 			if (!isOpen(session.socket)) {
+				this.evictClosedSession(id, session)
 				continue
 			}
 			try {
 				session.socket.send(HEARTBEAT_FRAME)
 			} catch {
+				this.evictClosedSession(id, session)
 				closeSocket(session.socket, 1011, 'heartbeat failed')
 			}
 		}
@@ -1107,42 +1730,100 @@ export class Hbbs extends DurableObject<WorkerEnv> {
 		return false
 	}
 
+	private reconcileAlarmSafely(action: string): Promise<void> {
+		return this.reconcileAlarm().catch((error) => {
+			logEvent(`failed to ${action} rendezvous alarm`, {
+				error: error instanceof Error ? error.message : String(error),
+			})
+		})
+	}
+
 	/**
 	 * One alarm drives both pending-registration timeouts and heartbeats; it
 	 * is set to whichever is due first, or cleared when nothing is connected.
+	 * Concurrent callers coalesce into a single serialized loop so storage
+	 * calls can never interleave out of order or resurrect an alarm on an
+	 * empty Durable Object.
 	 */
-	private async reconcileAlarm(): Promise<void> {
-		let next: number | undefined
-		for (const socket of this.ctx.getWebSockets()) {
-			const meta = readHbbsAttachment(socket)
-			if (socket.readyState >= 2 || meta?.kind !== 'pending') {
-				continue
-			}
-			const deadline = meta.connectedAt + PENDING_CONNECTION_TIMEOUT_MS
-			if (next === undefined || deadline < next) {
-				next = deadline
-			}
+	private reconcileAlarm(): Promise<void> {
+		if (this.alarmReconciling) {
+			this.alarmReconcileDirty = true
+			return this.alarmReconcilePromise ?? Promise.resolve()
 		}
-
-		if (this.hasOpenSessions()) {
-			if (this.nextHeartbeatAt === 0) {
-				const now = Date.now()
-				const stored = await this.ctx.storage.getAlarm()
-				this.nextHeartbeatAt = stored !== null && stored > now
-					? Math.min(stored, now + HBBS_HEARTBEAT_INTERVAL_MS)
-					: now + HBBS_HEARTBEAT_INTERVAL_MS
-			}
-			if (next === undefined || this.nextHeartbeatAt < next) {
-				next = this.nextHeartbeatAt
-			}
-		} else {
-			this.nextHeartbeatAt = 0
+		this.alarmReconciling = true
+		const promise = this.runReconcileAlarmLoop()
+		if (this.alarmReconciling) {
+			this.alarmReconcilePromise = promise
 		}
+		return promise
+	}
 
-		if (next === undefined) {
-			await this.ctx.storage.deleteAlarm()
-		} else {
-			await this.ctx.storage.setAlarm(next)
+	private async runReconcileAlarmLoop(): Promise<void> {
+		try {
+			do {
+				this.alarmReconcileDirty = false
+				if (this.alarmForceResync) {
+					this.alarmForceResync = false
+					this.scheduledAlarmAt = undefined
+				}
+
+				if (this.hasOpenSessions() && this.nextHeartbeatAt === 0) {
+					let stored: number | null
+					if (this.scheduledAlarmAt !== undefined) {
+						stored = this.scheduledAlarmAt
+					} else {
+						stored = await this.ctx.storage.getAlarm(UNGATED_GET_ALARM_OPTIONS)
+						if (this.scheduledAlarmAt === undefined) {
+							this.scheduledAlarmAt = stored
+						}
+					}
+					const now = Date.now()
+					if (this.hasOpenSessions() && this.nextHeartbeatAt === 0) {
+						this.nextHeartbeatAt = stored !== null && stored > now
+							? Math.min(stored, now + HBBS_HEARTBEAT_INTERVAL_MS)
+							: now + HBBS_HEARTBEAT_INTERVAL_MS
+					}
+				}
+
+				let next: number | undefined
+				for (const [socket, connectedAt] of this.pendingSockets) {
+					if (socket.readyState >= 2) {
+						this.pendingSockets.delete(socket)
+						this.deleteOffersForSocket(socket)
+						continue
+					}
+					const deadline = connectedAt + PENDING_CONNECTION_TIMEOUT_MS
+					if (next === undefined || deadline < next) {
+						next = deadline
+					}
+				}
+
+				if (this.hasOpenSessions()) {
+					if (next === undefined || this.nextHeartbeatAt < next) {
+						next = this.nextHeartbeatAt
+					}
+				} else {
+					this.nextHeartbeatAt = 0
+				}
+
+				try {
+					if (next === undefined) {
+						if (this.scheduledAlarmAt !== null) {
+							await this.ctx.storage.deleteAlarm(UNGATED_ALARM_OPTIONS)
+							this.scheduledAlarmAt = null
+						}
+					} else if (this.scheduledAlarmAt !== next) {
+						await this.ctx.storage.setAlarm(next, UNGATED_ALARM_OPTIONS)
+						this.scheduledAlarmAt = next
+					}
+				} catch (error) {
+					this.scheduledAlarmAt = undefined
+					throw error
+				}
+			} while (this.alarmReconcileDirty)
+		} finally {
+			this.alarmReconciling = false
+			this.alarmReconcilePromise = undefined
 		}
 	}
 }
